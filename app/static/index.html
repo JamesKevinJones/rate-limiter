@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rate Limiter Demo</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="brand-icon">⏱</span>
+        <div>
+          <h1>Rate Limiter Demo</h1>
+          <p class="subtitle">Sliding window API rate limiting with FastAPI</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="health-status" class="health-badge health-loading">Checking…</span>
+        <a href="/docs" class="btn btn-ghost" target="_blank" rel="noopener">API Docs</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero card">
+      <h2>How it works</h2>
+      <p>
+        This API enforces a <strong>sliding window</strong> rate limit per client.
+        Clients are identified by <code>X-API-Key</code> header when provided, otherwise by IP address.
+        Exceeded requests receive <code>HTTP 429</code> with a <code>Retry-After</code> header.
+      </p>
+      <div class="tags">
+        <span class="tag">FastAPI</span>
+        <span class="tag">Sliding Window</span>
+        <span class="tag">429 + Retry-After</span>
+        <span class="tag">Redis-ready</span>
+      </div>
+    </section>
+
+    <div class="grid">
+      <section class="card">
+        <h2>Current limits</h2>
+        <dl class="config-list" id="config-list">
+          <div><dt>Algorithm</dt><dd id="cfg-algorithm">—</dd></div>
+          <div><dt>Max requests</dt><dd id="cfg-max">—</dd></div>
+          <div><dt>Window</dt><dd id="cfg-window">—</dd></div>
+          <div><dt>Identifier</dt><dd>API key or IP</dd></div>
+        </dl>
+      </section>
+
+      <section class="card">
+        <h2>Live tester</h2>
+        <form id="tester-form" class="tester-form">
+          <label for="api-key">API Key (optional)</label>
+          <input id="api-key" type="text" placeholder="e.g. demo-key-1" autocomplete="off">
+
+          <label for="burst-count">Burst size</label>
+          <div class="burst-row">
+            <input id="burst-count" type="range" min="1" max="25" value="15">
+            <output id="burst-output" for="burst-count">15</output>
+          </div>
+
+          <button type="submit" class="btn btn-primary" id="send-burst">Send burst</button>
+        </form>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="results-header">
+        <h2>Results</h2>
+        <div class="summary" id="summary">
+          <span class="summary-item allowed">Allowed: <strong id="sum-allowed">0</strong></span>
+          <span class="summary-item blocked">Blocked: <strong id="sum-blocked">0</strong></span>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Status</th>
+              <th>Remaining</th>
+              <th>Retry-After</th>
+              <th>Time</th>
+            </tr>
+          </thead>
+          <tbody id="results-body">
+            <tr class="empty-row">
+              <td colspan="5">Send a burst to see live rate-limit responses.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <p>Rate-limited endpoint: <code>GET /api/resource</code> · Dashboard and static assets are exempt</p>
+    </div>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
