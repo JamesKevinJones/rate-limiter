@@ -21,6 +21,8 @@ Protects your API from abuse by limiting how many requests each client can make 
 
 ---
 
+**Live demo:** https://rate-limiter-beige.vercel.app
+
 ## Try it in 30 seconds
 
 ```bash
@@ -37,6 +39,8 @@ python -m uvicorn app.main:app --reload
 ```
 
 The dashboard lets you fire burst requests, watch `200` vs `429` responses live, and see rate-limit headers in a table — no curl required.
+
+Default backend is **in-memory** (zero config). Set `USE_REDIS=true` and `REDIS_URL=...` for Redis.
 
 ---
 

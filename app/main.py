@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,11 +15,19 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 
 def create_app(
-  max_requests: int = 10,
-  window_seconds: int = 60,
-  use_redis: bool = False,
-  redis_url: str = "redis://localhost:6379/0",
+  max_requests: int | None = None,
+  window_seconds: int | None = None,
+  use_redis: bool | None = None,
+  redis_url: str | None = None,
 ) -> FastAPI:
+  max_requests = max_requests if max_requests is not None else int(os.getenv("RATE_LIMIT_MAX", "10"))
+  window_seconds = (
+    window_seconds if window_seconds is not None else int(os.getenv("RATE_LIMIT_WINDOW", "60"))
+  )
+  if use_redis is None:
+    use_redis = os.getenv("USE_REDIS", "false").lower() in {"1", "true", "yes"}
+  redis_url = redis_url or os.getenv("REDIS_URL", "redis://localhost:6379/0")
+
   config = RateLimitConfig(max_requests=max_requests, window_seconds=window_seconds)
 
   if use_redis:
@@ -44,7 +53,8 @@ def create_app(
     limiter=limiter,
     exempt_paths={"/", "/health", "/api/config", "/docs", "/redoc", "/openapi.json"},
   )
-  app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+  if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
   @app.get("/")
   async def dashboard() -> FileResponse:
@@ -60,6 +70,7 @@ def create_app(
       "algorithm": "sliding_window",
       "max_requests": config.max_requests,
       "window_seconds": config.window_seconds,
+      "backend": "redis" if use_redis else "memory",
     }
 
   @app.get("/api/resource")
