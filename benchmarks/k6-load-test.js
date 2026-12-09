@@ -1,0 +1,124 @@
+// Load test: 500 VUs split across two scenarios that run at the same time.
+//
+//   contention    250 VUs, all on ONE key  -> proves no over-admission across replicas
+//   multi_tenant  250 VUs, one key per VU  -> throughput and latency with little denial
+//
+// The contention check is exact: the run (30 s) is shorter than the window (60 s),
+// so a correct sliding-window limiter admits exactly LIMIT requests for the hot key,
+// however many replicas and connections race for it. More is a race; fewer is a bug too.
+//
+// Run (inside the compose network, see .github/workflows/ci.yml):
+//   k6 run -e BASE_URL=http://api:8000 -e LIMIT=1000 benchmarks/k6-load-test.js
+import http from "k6/http";
+import { check, sleep } from "k6";
+import { Counter } from "k6/metrics";
+
+const BASE_URL = __ENV.BASE_URL || "http://localhost:8000";
+const LIMIT = Number(__ENV.LIMIT || 1000);
+const DURATION = __ENV.DURATION || "30s";
+const RUN_ID = __ENV.RUN_ID || `${Date.now()}`;
+const HOT_KEY = `hot-${RUN_ID}`;
+const OUT_DIR = __ENV.OUT_DIR || ".";
+
+const hotAllowed = new Counter("hot_key_allowed");
+const hotDenied = new Counter("hot_key_denied");
+const degraded = new Counter("degraded_responses");
+const unexpected = new Counter("unexpected_status");
+
+export const options = {
+  // Each new connection picks a random replica from Docker DNS.
+  dns: { ttl: "0", select: "random", policy: "preferIPv4" },
+  summaryTrendStats: ["avg", "min", "med", "p(95)", "p(99)", "max"],
+  scenarios: {
+    contention: {
+      executor: "constant-vus",
+      vus: 250,
+      duration: DURATION,
+      exec: "contention",
+    },
+    multi_tenant: {
+      executor: "constant-vus",
+      vus: 250,
+      duration: DURATION,
+      exec: "multiTenant",
+    },
+  },
+  thresholds: {
+    // Correctness gates.
+    hot_key_allowed: [`count==${LIMIT}`],
+    degraded_responses: ["count==0"],
+    unexpected_status: ["count==0"],
+    // No latency targets are asserted; these only make k6 report per-scenario series.
+    "http_req_duration{scenario:contention}": ["p(99)>=0"],
+    "http_req_duration{scenario:multi_tenant}": ["p(99)>=0"],
+    "http_reqs{scenario:contention}": ["count>=0"],
+    "http_reqs{scenario:multi_tenant}": ["count>=0"],
+  },
+};
+
+export function setup() {
+  for (let i = 0; i < 60; i++) {
+    const res = http.get(`${BASE_URL}/readyz`);
+    if (res.status === 200) return;
+    sleep(1);
+  }
+  throw new Error("service never became ready");
+}
+
+function record(res, isHot) {
+  if (res.headers["X-Ratelimit-Degraded"]) degraded.add(1);
+  if (res.status !== 200 && res.status !== 429) unexpected.add(1);
+  if (isHot) {
+    if (res.status === 200) hotAllowed.add(1);
+    else if (res.status === 429) hotDenied.add(1);
+  }
+  check(res, { "200 or 429": (r) => r.status === 200 || r.status === 429 });
+}
+
+export function contention() {
+  const res = http.get(`${BASE_URL}/api/resource`, { headers: { "X-API-Key": HOT_KEY } });
+  record(res, true);
+}
+
+export function multiTenant() {
+  const res = http.get(`${BASE_URL}/api/resource`, {
+    headers: { "X-API-Key": `tenant-${RUN_ID}-${__VU}` },
+  });
+  record(res, false);
+}
+
+function metric(data, name) {
+  return data.metrics[name] ? data.metrics[name].values : {};
+}
+
+function ms(v) {
+  return v === undefined ? "n/a" : v.toFixed(2);
+}
+
+export function handleSummary(data) {
+  const seconds = data.state.testRunDurationMs / 1000;
+  const rows = ["contention", "multi_tenant"].map((s) => {
+    const d = metric(data, `http_req_duration{scenario:${s}}`);
+    const n = metric(data, `http_reqs{scenario:${s}}`).count || 0;
+    return `| ${s} | 250 | ${n} | ${(n / seconds).toFixed(0)} | ${ms(d.med)} | ${ms(d["p(95)"])} | ${ms(d["p(99)"])} |`;
+  });
+  const allowed = metric(data, "hot_key_allowed").count || 0;
+  const denied = metric(data, "hot_key_denied").count || 0;
+  const md = [
+    "| Scenario | VUs | Requests | req/s | p50 ms | p95 ms | p99 ms |",
+    "|---|---|---|---|---|---|---|",
+    ...rows,
+    "",
+    `Hot key: limit ${LIMIT}, allowed ${allowed}, denied ${denied}, ` +
+      `degraded ${metric(data, "degraded_responses").count || 0}, ` +
+      `unexpected status ${metric(data, "unexpected_status").count || 0}. ` +
+      `Result: ${allowed === LIMIT ? "PASS (exactly the limit admitted)" : "FAIL"}.`,
+    `Run length ${seconds.toFixed(1)} s.`,
+    "",
+  ].join("\n");
+  return {
+    stdout: md,
+    [`${OUT_DIR}/k6-summary.json`]: JSON.stringify(data, null, 2),
+    [`${OUT_DIR}/benchmark.md`]: md,
+  };
+}
