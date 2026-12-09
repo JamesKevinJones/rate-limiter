@@ -25,7 +25,7 @@ def redis_url() -> Iterator[str]:
       pytest.fail("REQUIRE_DOCKER=1 but Docker is not reachable")
     pytest.skip("Docker not available; integration tests need a real Redis container")
 
-  from testcontainers.redis import RedisContainer
+  from testcontainers.community.redis import RedisContainer
 
   with RedisContainer("redis:7.4-alpine") as container:
     host = container.get_container_host_ip()

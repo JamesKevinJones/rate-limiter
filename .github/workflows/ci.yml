@@ -102,7 +102,7 @@ jobs:
         run: |
           # Both API replicas are scraped.
           for i in $(seq 1 30); do
-            up=$(curl -fsS 'localhost:9090/api/v1/query?query=sum(up{job="rate-limiter"})' | jq -r '.data.result[0].value[1] // 0')
+            up=$(curl -fsS --get localhost:9090/api/v1/query --data-urlencode 'query=sum(up{job="rate-limiter"})' | jq -r '.data.result[0].value[1] // 0')
             [ "$up" = "2" ] && break; sleep 2
           done
           echo "replicas up: $up"; [ "$up" = "2" ]
