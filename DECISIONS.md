@@ -1,0 +1,197 @@
+# Architecture Decision Records
+
+Each record covers what was decided, the options considered, and what it costs.
+Numbered in the order they were made. Status is Accepted unless noted.
+
+---
+
+## ADR-001: Every decision is one atomic Lua script, loaded by SHA
+
+**Context.** Several API replicas share one Redis key per client. A limiter that
+reads the count, decides in Python, then writes, lets two replicas both read
+"99 of 100" and both admit. That is over-admission, and it gets worse with load.
+
+**Options.**
+1. `MULTI/EXEC` with `WATCH`: optimistic, but under contention most transactions
+   abort and retry, so the hot key gets the most round trips.
+2. Redis-side locking (`SET NX` + release): two extra round trips per request
+   and a lock-expiry edge case.
+3. **A Lua script per strategy, run with `EVALSHA`.** Redis runs scripts one at a
+   time, so read-decide-write happens in one step.
+
+**Decision.** Option 3. Scripts are registered with `SCRIPT LOAD` and cached by
+SHA. If Redis answers `NOSCRIPT` (restart, failover, `SCRIPT FLUSH`), the backend
+reloads once and retries. This shows up in `rate_limit_script_reloads_total`.
+
+**Trade-offs.** Scripts block Redis while they run, so they stay short and
+bounded (O(log n) `ZSET` work). In Redis Cluster, every key a script touches must
+hash to one slot. Each script touches exactly one key, so that already holds.
+
+**Evidence.** `tests/integration/test_redis_real.py` starts 8 OS processes, each
+with its own connection pool, which fire 400 concurrent requests at one key with
+a limit of 100. The test asserts that exactly 100 are admitted.
+
+---
+
+## ADR-002: Two strategies, selectable at runtime
+
+**Context.** Different endpoints want different shapes of limit.
+
+| | Sliding-window log (`sliding_window`) | Token bucket (`token_bucket`) |
+|---|---|---|
+| Redis type | `ZSET`, one member per admitted request | `HASH {tokens, ts}` |
+| Memory per key | O(limit) | O(1) |
+| Accuracy | Exact: never more than N in any rolling window | Average rate exact; allows a burst of up to N |
+| Burst after idle | No | Yes, up to capacity |
+| Retry-After | Exact (oldest entry leaves) | Exact (time to the next token) |
+| Good for | Strict quotas, billing, abuse limits | Interactive APIs where short bursts are fine |
+
+**Options considered and rejected.**
+- *Fixed window:* the cheapest, but it allows 2N at a window boundary.
+- *Sliding-window counter (two buckets):* O(1), but approximate, and it can
+  over-admit by up to about one window's worth during skewed traffic.
+
+**Decision.** Ship both, toggled by `RATE_LIMIT_STRATEGY`. The strategy is part
+of the Redis key (`ratelimit:<strategy>:<client>`), so switching on a live Redis
+never reads a `ZSET` as a `HASH` (`WRONGTYPE`).
+
+**Trade-off.** The sliding-window log costs memory that grows with the limit. At
+`limit=10_000` per client, the hot keys are big `ZSET`s. Use the token bucket
+for large limits.
+
+---
+
+## ADR-003: Use the Redis clock, not the worker clock
+
+**Context.** If each replica passes its own `time.time()`, skew between hosts
+moves the window. A replica that is 2 s behind can admit requests that another
+replica already counts as inside the window.
+
+**Decision.** By default the scripts call `redis.call('TIME')`, so one clock
+decides for the whole fleet. Tests pass an explicit time (`now_ms`) so they are
+deterministic. `RedisBackend(use_server_time=False)` exists for Redis-compatible
+servers without `TIME` in scripts.
+
+**Trade-off.** Since Redis 5, scripts are replicated by effects, so a
+non-deterministic `TIME` call is fine. On a Redis older than 5 it would be refused.
+
+---
+
+## ADR-004: Circuit breaker with an explicit failure mode
+
+**Context.** When Redis is down, every request would wait for a timeout, and the
+limiter would turn a Redis outage into a full API outage.
+
+**Options.**
+1. Let errors propagate (500s): the worst of both.
+2. Always fail open: the API stays up but is unprotected.
+3. Always fail closed: protected, but a Redis blip takes the API down.
+4. **Breaker plus configurable mode.**
+
+**Decision.** Option 4. Each backend call has a timeout (`RATE_LIMIT_BACKEND_TIMEOUT`,
+default 250 ms). After `RATE_LIMIT_BREAKER_THRESHOLD` consecutive failures the
+breaker opens and the backend is not called at all for `RATE_LIMIT_BREAKER_RESET`
+seconds. After that, one trial request decides whether it closes again. While
+degraded:
+- `RATE_LIMIT_FAILURE_MODE=open` allows the request and marks it `x-ratelimit-degraded: fail-open`.
+- `RATE_LIMIT_FAILURE_MODE=closed` returns `503` problem+json with a `Retry-After` equal to the breaker reset.
+
+Every fallback increments `rate_limit_fallback_total{reason,mode}`.
+`rate_limit_circuit_state` shows the breaker state.
+
+**Trade-off.** The breaker is per process, not shared, so each replica discovers
+the outage on its own (up to threshold × replicas slow calls). Sharing breaker
+state would need the very dependency that is down.
+
+---
+
+## ADR-005: Liveness and readiness are different questions
+
+`/healthz` answers "is the process alive" and never touches Redis. If Redis
+failed liveness, the orchestrator would restart every replica during a Redis
+outage, which fixes nothing. `/readyz` PINGs Redis with the same timeout and
+returns 503 problem+json when it can't. That takes the replica out of rotation
+in fail-closed setups. `/health` remains as an alias for the demo dashboard.
+
+---
+
+## ADR-006: Graceful shutdown comes from uvicorn; the image's job is not to break it
+
+Uvicorn already handles `SIGTERM`/`SIGINT`: it stops accepting, waits for
+in-flight requests (up to `--timeout-graceful-shutdown`), then runs the lifespan
+shutdown, where the app closes the Redis pool and flushes spans. The Dockerfile
+uses the exec form, so uvicorn is PID 1 and actually receives the signal. A shell
+wrapper would swallow it. `stop_grace_period: 15s` in compose is longer than the
+10 s drain.
+
+Proof: `tests/test_shutdown.py` starts a real uvicorn process, signals it in the
+middle of a 1.5 s request, and asserts that the request returns 200 and that
+shutdown completes. CI also stops the built container and checks its logs.
+
+---
+
+## ADR-007: Observability: Prometheus pull, OTLP traces, JSON logs, one correlation ID
+
+- **Metrics:** `prometheus_client` with RED metrics (`http_requests_total`,
+  `http_request_duration_seconds`, labelled by route *template* to bound
+  cardinality), plus limiter metrics (`rate_limit_requests_total{decision,strategy}`,
+  `rate_limit_redis_latency_seconds`, `rate_limit_check_duration_seconds`,
+  `rate_limit_fallback_total`). Buckets start at 100 µs because the limiter's
+  overhead is the number that matters.
+- **One worker per container; scale with replicas.** Prometheus finds replicas
+  through Docker DNS (`dns_sd_configs`). Several uvicorn workers in one container
+  would need `prometheus_client` multiprocess mode, which has its own trade-offs
+  (no Gauges of certain kinds, and a shared directory).
+- **Tracing:** OpenTelemetry server spans (FastAPI instrumentation), plus
+  `rate_limit.check` and `redis.evalsha` child spans. Export is OTLP/HTTP and is
+  on only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (Jaeger in compose).
+- **Logs:** one JSON line per request with `request_id` (`X-Request-ID`, accepted
+  from the caller only if it matches `[A-Za-z0-9._-]{1,128}` so it can't inject
+  into logs), `trace_id`, status and `duration_ms`.
+
+**Trade-off.** `/metrics` is unauthenticated and on the same port. That is fine
+inside a private network. On a public deployment, put it behind the ingress or a
+separate port.
+
+---
+
+## ADR-008: Real Redis in tests, with an honest split
+
+- **Unit tests** run the real Lua scripts on `fakeredis` (it embeds Lua through
+  `lupa`). That makes them fast enough to run on every save, and they cover the
+  script logic, `NOSCRIPT` reload, and Redis `TIME`.
+- **Integration tests** (`tests/integration`) use Testcontainers with `redis:7.4-alpine`.
+  They run in CI with `REQUIRE_DOCKER=1`, which turns "Docker missing" from a
+  skip into a failure, so CI can't pass without running them.
+- Breaker and timeout tests use a backend wrapper that really raises
+  `redis.ConnectionError`, plus a real connection-refused port. Nothing is
+  patched inside redis-py.
+
+---
+
+## ADR-009: Benchmarks run in CI, not on a laptop
+
+**Context.** The development laptop has no Docker. A laptop benchmark is also
+not reproducible by anyone else.
+
+**Decision.** The `benchmark` CI job brings up the compose stack (2 API
+replicas, Redis, Prometheus, Grafana, Jaeger) and runs k6 with 500 VUs on the
+same Docker network. It publishes the results, the runner specs and the commit
+SHA to the job summary and to an artifact. The README quotes those numbers and
+links the run.
+
+**Trade-off.** GitHub-hosted runners are shared, 4-vCPU VMs that run k6, the API
+and Redis on the same host, so absolute numbers are pessimistic and noisy
+between runs. The correctness result (the hot key admits exactly the limit)
+doesn't depend on hardware.
+
+---
+
+## ADR-010 (Open): Client identity trusts `X-Forwarded-For`
+
+The key is `X-API-Key`, else the first `X-Forwarded-For` hop, else the socket IP.
+`X-Forwarded-For` is trusted as sent, so a client that talks to the API directly
+can rotate it to escape its limit. Behind a proxy that overwrites the header
+(Vercel and most ingresses do), this is safe. Directly exposed, it is not.
+Planned fix: a `TRUSTED_PROXIES` setting that honours the header only from
+listed proxy addresses.
