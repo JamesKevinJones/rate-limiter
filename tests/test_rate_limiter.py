@@ -95,9 +95,7 @@ async def test_concurrent_requests_per_client() -> None:
   base_time = 1_700_000_000_000
 
   async def burst(client_id: str) -> list[bool]:
-    results = await asyncio.gather(
-      *[limiter.is_allowed(client_id, now_ms=base_time) for _ in range(6)]
-    )
+    results = await asyncio.gather(*[limiter.is_allowed(client_id, now_ms=base_time) for _ in range(6)])
     return [result.allowed for result in results]
 
   client_results = await asyncio.gather(
@@ -131,7 +129,11 @@ async def test_middleware_returns_429_with_retry_after(client: AsyncClient) -> N
   assert int(blocked.headers["retry-after"]) >= 1
   assert blocked.headers["x-ratelimit-limit"] == "3"
   assert blocked.headers["x-ratelimit-remaining"] == "0"
-  assert blocked.json() == {"detail": "Too Many Requests"}
+  assert blocked.headers["content-type"] == "application/problem+json"
+  problem = blocked.json()
+  assert problem["status"] == 429
+  assert problem["title"] == "Too Many Requests"
+  assert problem["instance"] == "/api/resource"
 
 
 @pytest.mark.asyncio
@@ -197,4 +199,6 @@ async def test_api_config_returns_limits(client: AsyncClient) -> None:
     "algorithm": "sliding_window",
     "max_requests": 3,
     "window_seconds": 60,
+    "backend": "memory",
+    "failure_mode": "open",
   }

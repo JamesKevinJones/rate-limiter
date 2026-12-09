@@ -1,17 +1,39 @@
+import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import cast
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from rate_limiter.algorithms.sliding_window import SlidingWindowLimiter
+from rate_limiter.backends.base import RateLimitBackend
 from rate_limiter.backends.memory import InMemoryBackend
-from rate_limiter.config import RateLimitConfig
+from rate_limiter.config import FailureMode, RateLimitConfig, Strategy
+from rate_limiter.limiter import RateLimiter
 from rate_limiter.middleware import RateLimitMiddleware
+from rate_limiter.observability import RequestContextMiddleware, configure_logging
+from rate_limiter.problem import problem_body
 
 STATIC_DIR = Path(__file__).parent / "static"
+EXEMPT_PATHS = {
+  "/",
+  "/health",
+  "/healthz",
+  "/readyz",
+  "/api/config",
+  "/docs",
+  "/redoc",
+  "/openapi.json",
+}
+
+logger = logging.getLogger("rate_limiter.app")
+
+
+def _env_bool(name: str, default: str = "false") -> bool:
+  return os.getenv(name, default).lower() in {"1", "true", "yes"}
 
 
 def create_app(
@@ -19,58 +41,104 @@ def create_app(
   window_seconds: int | None = None,
   use_redis: bool | None = None,
   redis_url: str | None = None,
+  strategy: str | None = None,
+  failure_mode: str | None = None,
+  backend: RateLimitBackend | None = None,
 ) -> FastAPI:
-  max_requests = max_requests if max_requests is not None else int(os.getenv("RATE_LIMIT_MAX", "10"))
-  window_seconds = (
-    window_seconds if window_seconds is not None else int(os.getenv("RATE_LIMIT_WINDOW", "60"))
+  config = RateLimitConfig(
+    max_requests=max_requests if max_requests is not None else int(os.getenv("RATE_LIMIT_MAX", "10")),
+    window_seconds=(
+      window_seconds if window_seconds is not None else int(os.getenv("RATE_LIMIT_WINDOW", "60"))
+    ),
+    strategy=cast(Strategy, strategy or os.getenv("RATE_LIMIT_STRATEGY", "sliding_window")),
+    failure_mode=cast(FailureMode, failure_mode or os.getenv("RATE_LIMIT_FAILURE_MODE", "open")),
+    backend_timeout_seconds=float(os.getenv("RATE_LIMIT_BACKEND_TIMEOUT", "0.25")),
+    breaker_failure_threshold=int(os.getenv("RATE_LIMIT_BREAKER_THRESHOLD", "5")),
+    breaker_reset_seconds=float(os.getenv("RATE_LIMIT_BREAKER_RESET", "5")),
   )
-  if use_redis is None:
-    use_redis = os.getenv("USE_REDIS", "false").lower() in {"1", "true", "yes"}
-  redis_url = redis_url or os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
-  config = RateLimitConfig(max_requests=max_requests, window_seconds=window_seconds)
+  if backend is None:
+    if use_redis is None:
+      use_redis = _env_bool("USE_REDIS")
+    if use_redis:
+      from redis.asyncio import Redis
 
-  if use_redis:
-    from redis.asyncio import Redis
+      from rate_limiter.backends.redis_backend import RedisBackend
 
-    from rate_limiter.backends.redis_backend import RedisBackend
+      url = redis_url or os.getenv("REDIS_URL") or "redis://localhost:6379/0"
+      backend = RedisBackend(
+        Redis.from_url(
+          url,
+          socket_timeout=config.backend_timeout_seconds,
+          socket_connect_timeout=config.backend_timeout_seconds,
+        )
+      )
+    else:
+      backend = InMemoryBackend()
 
-    redis = Redis.from_url(redis_url, decode_responses=False)
-    backend = RedisBackend(redis)
-  else:
-    backend = InMemoryBackend()
-
-  limiter = SlidingWindowLimiter(backend, config)
+  limiter = RateLimiter(backend, config)
 
   @asynccontextmanager
-  async def lifespan(app: FastAPI):
+  async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    logger.info(
+      "startup",
+      extra={
+        "fields": {
+          "backend": backend.name,
+          "strategy": config.strategy,
+          "failure_mode": config.failure_mode,
+        }
+      },
+    )
     yield
+    # Uvicorn calls this after it has stopped accepting connections and drained
+    # in-flight requests (SIGTERM / SIGINT), so closing the pool here is safe.
+    logger.info("shutdown: closing backend")
     await limiter.close()
 
-  app = FastAPI(title="Rate Limiter Demo", lifespan=lifespan)
-  app.add_middleware(
-    RateLimitMiddleware,
-    limiter=limiter,
-    exempt_paths={"/", "/health", "/api/config", "/docs", "/redoc", "/openapi.json"},
-  )
+  app = FastAPI(title="Rate Limiter", lifespan=lifespan)
+  app.state.limiter = limiter
+  app.add_middleware(RateLimitMiddleware, limiter=limiter, exempt_paths=EXEMPT_PATHS)
+  # Added last = outermost, so 429/503 responses also get a request ID and an access log.
+  app.add_middleware(RequestContextMiddleware)
   if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-  @app.get("/")
+  @app.get("/", include_in_schema=False)
   async def dashboard() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
-  @app.get("/health")
-  async def health() -> dict[str, str]:
+  @app.get("/healthz")
+  async def healthz() -> dict[str, str]:
+    """Liveness: the process is up. Never checks dependencies."""
     return {"status": "ok"}
+
+  # Kept for the dashboard and older clients.
+  app.add_api_route("/health", healthz, methods=["GET"], include_in_schema=False)
+
+  @app.get("/readyz", response_model=None)
+  async def readyz() -> Response:
+    """Readiness: the backend answers a PING within the timeout."""
+    if await limiter.ready():
+      return JSONResponse({"status": "ready", "backend": backend.name})
+    body = problem_body(
+      503,
+      "Service Unavailable",
+      f"{backend.name} backend did not answer PING",
+      instance="/readyz",
+      backend=backend.name,
+      breaker=limiter.breaker.state,
+    )
+    return Response(body, status_code=503, media_type="application/problem+json")
 
   @app.get("/api/config")
   async def api_config() -> dict[str, int | str]:
     return {
-      "algorithm": "sliding_window",
+      "algorithm": config.strategy,
       "max_requests": config.max_requests,
       "window_seconds": config.window_seconds,
-      "backend": "redis" if use_redis else "memory",
+      "backend": backend.name,
+      "failure_mode": config.failure_mode,
     }
 
   @app.get("/api/resource")
@@ -80,10 +148,18 @@ def create_app(
   return app
 
 
+configure_logging(os.getenv("LOG_LEVEL", "INFO"))
 app = create_app()
 
 
 def main() -> None:
   import uvicorn
 
-  uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=True)
+  uvicorn.run(
+    "app.main:app",
+    host=os.getenv("HOST", "127.0.0.1"),
+    port=int(os.getenv("PORT", "8000")),
+    access_log=False,
+    log_config=None,
+    timeout_graceful_shutdown=int(os.getenv("SHUTDOWN_GRACE_SECONDS", "10")),
+  )
