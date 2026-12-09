@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 
 from redis.exceptions import RedisError
 
+from rate_limiter import metrics
 from rate_limiter.backends.base import RateLimitBackend
 from rate_limiter.config import RateLimitConfig
 from rate_limiter.models import RateLimitResult
 from rate_limiter.resilience import CircuitBreaker
+from rate_limiter.tracing import tracer
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +59,19 @@ class RateLimiter:
     return f"{self._config.key_prefix}:{self._config.strategy}:{identifier}"
 
   async def is_allowed(self, identifier: str, now_ms: int | None = None) -> RateLimitResult:
+    strategy = self._config.strategy
+    start = time.perf_counter()
+    with tracer.start_as_current_span("rate_limit.check") as span:
+      span.set_attribute("rate_limit.strategy", strategy)
+      span.set_attribute("rate_limit.backend", self._backend.name)
+      result = await self._decide(identifier, now_ms)
+      span.set_attribute("rate_limit.allowed", result.allowed)
+      span.set_attribute("rate_limit.degraded", result.degraded)
+    metrics.CHECK_DURATION.labels(strategy).observe(time.perf_counter() - start)
+    metrics.REQUESTS.labels("allowed" if result.allowed else "denied", strategy).inc()
+    return result
+
+  async def _decide(self, identifier: str, now_ms: int | None) -> RateLimitResult:
     if not self._breaker.allow_request():
       return self._fallback("breaker_open")
 
@@ -83,6 +99,7 @@ class RateLimiter:
 
   def _fallback(self, reason: str) -> RateLimitResult:
     self.fallback_count += 1
+    metrics.FALLBACK.labels(reason, self._config.failure_mode).inc()
     limit = self._config.max_requests
     if self._config.failure_mode == "open":
       return RateLimitResult(allowed=True, limit=limit, remaining=limit, retry_after=0, degraded=True)

@@ -14,6 +14,9 @@ from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from rate_limiter import metrics
+from rate_limiter.tracing import current_trace_id
+
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 REQUEST_ID_HEADER = b"x-request-id"
@@ -34,6 +37,9 @@ class JsonFormatter(logging.Formatter):
     request_id = request_id_var.get()
     if request_id:
       payload["request_id"] = request_id
+    trace_id = current_trace_id()
+    if trace_id:
+      payload["trace_id"] = trace_id
     fields = getattr(record, "fields", None)
     if isinstance(fields, dict):
       payload.update(fields)
@@ -85,15 +91,22 @@ class RequestContextMiddleware:
     try:
       await self.app(scope, receive, send_wrapper)
     finally:
+      elapsed = time.perf_counter() - start
+      # Route template, not raw path, to keep label cardinality bounded.
+      route = getattr(scope.get("route"), "path", None) or "unmatched"
+      method = str(scope.get("method", ""))
+      metrics.HTTP_REQUESTS.labels(method, route, str(status)).inc()
+      metrics.HTTP_DURATION.labels(method, route).observe(elapsed)
       access_logger.info(
         "request",
         extra={
           "fields": {
             "request_id": request_id,
+            "trace_id": current_trace_id(),
             "method": scope.get("method"),
             "path": scope.get("path"),
             "status": status,
-            "duration_ms": round((time.perf_counter() - start) * 1000, 3),
+            "duration_ms": round(elapsed * 1000, 3),
           }
         },
       )

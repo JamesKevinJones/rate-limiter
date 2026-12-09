@@ -7,10 +7,12 @@ from typing import Any
 
 from redis.exceptions import NoScriptError
 
+from rate_limiter import metrics
 from rate_limiter.backends.base import RateLimitBackend
 from rate_limiter.config import Strategy
 from rate_limiter.models import RateLimitResult
 from rate_limiter.scripts import SCRIPTS
+from rate_limiter.tracing import tracer
 
 logger = logging.getLogger(__name__)
 
@@ -38,14 +40,24 @@ class RedisBackend(RateLimitBackend):
     return sha
 
   async def _eval(self, name: str, keys: list[str], args: list[Any]) -> Any:
-    sha = self._shas.get(name) or await self._load(name)
-    try:
-      return await self._redis.evalsha(sha, len(keys), *keys, *args)
-    except NoScriptError:
-      self.script_reloads += 1
-      logger.warning("lua script missing from redis, reloading", extra={"fields": {"script": name}})
-      sha = await self._load(name)
-      return await self._redis.evalsha(sha, len(keys), *keys, *args)
+    start = time.perf_counter()
+    with tracer.start_as_current_span("redis.evalsha") as span:
+      span.set_attribute("db.system", "redis")
+      span.set_attribute("db.operation", "EVALSHA")
+      span.set_attribute("rate_limit.script", name)
+      try:
+        sha = self._shas.get(name) or await self._load(name)
+        try:
+          return await self._redis.evalsha(sha, len(keys), *keys, *args)
+        except NoScriptError:
+          self.script_reloads += 1
+          metrics.SCRIPT_RELOADS.inc()
+          span.add_event("noscript_reload")
+          logger.warning("lua script missing from redis, reloading", extra={"fields": {"script": name}})
+          sha = await self._load(name)
+          return await self._redis.evalsha(sha, len(keys), *keys, *args)
+      finally:
+        metrics.REDIS_LATENCY.labels(name).observe(time.perf_counter() - start)
 
   async def check_rate_limit(
     self,

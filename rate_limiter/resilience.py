@@ -5,6 +5,8 @@ import time
 from collections.abc import Callable
 from typing import Literal
 
+from rate_limiter import metrics
+
 logger = logging.getLogger(__name__)
 
 State = Literal["closed", "open", "half_open"]
@@ -75,3 +77,4 @@ class CircuitBreaker:
       extra={"fields": {"from": self.state, "to": state, "failures": self._failures}},
     )
     self.state = state
+    metrics.BREAKER_STATE.set(metrics.BREAKER_STATE_VALUES[state])

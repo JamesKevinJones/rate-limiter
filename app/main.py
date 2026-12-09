@@ -8,6 +8,7 @@ from typing import cast
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from rate_limiter.backends.base import RateLimitBackend
 from rate_limiter.backends.memory import InMemoryBackend
@@ -16,6 +17,7 @@ from rate_limiter.limiter import RateLimiter
 from rate_limiter.middleware import RateLimitMiddleware
 from rate_limiter.observability import RequestContextMiddleware, configure_logging
 from rate_limiter.problem import problem_body
+from rate_limiter.tracing import instrument_app, shutdown_tracing
 
 STATIC_DIR = Path(__file__).parent / "static"
 EXEMPT_PATHS = {
@@ -23,6 +25,7 @@ EXEMPT_PATHS = {
   "/health",
   "/healthz",
   "/readyz",
+  "/metrics",
   "/api/config",
   "/docs",
   "/redoc",
@@ -95,12 +98,14 @@ def create_app(
     # in-flight requests (SIGTERM / SIGINT), so closing the pool here is safe.
     logger.info("shutdown: closing backend")
     await limiter.close()
+    shutdown_tracing()
 
   app = FastAPI(title="Rate Limiter", lifespan=lifespan)
   app.state.limiter = limiter
   app.add_middleware(RateLimitMiddleware, limiter=limiter, exempt_paths=EXEMPT_PATHS)
   # Added last = outermost, so 429/503 responses also get a request ID and an access log.
   app.add_middleware(RequestContextMiddleware)
+  instrument_app(app)
   if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -130,6 +135,10 @@ def create_app(
       breaker=limiter.breaker.state,
     )
     return Response(body, status_code=503, media_type="application/problem+json")
+
+  @app.get("/metrics", include_in_schema=False)
+  async def prometheus_metrics() -> Response:
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
   @app.get("/api/config")
   async def api_config() -> dict[str, int | str]:
