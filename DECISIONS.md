@@ -282,9 +282,15 @@ opened and the limiter switched itself off precisely under load.
 **Decision.** Option 4. `LoadShedMiddleware` is the outermost middleware. Past
 `MAX_IN_FLIGHT` requests in flight it answers `503`, `Retry-After: 1`,
 `X-Load-Shed: 1` (problem+json), before any logging, limiter or Redis work.
-Health probes are exempt. It's off by default (`0`). Compose sets 64, equal to
-`REDIS_MAX_CONNECTIONS`, so an admitted request never waits for a Redis
-connection. Shed requests count in `http_requests_shed_total`.
+Health probes are exempt. It's off by default (`0`). The value is sized from
+measured CPU, not guessed: a replica serves about 450 req/s on one core (about
+2.2 ms of CPU per request), so a newly admitted request can queue behind about
+`MAX_IN_FLIGHT x 2.2 ms` of work. Compose first used 64 (about 140 ms of queue,
+plus shed traffic). That came too close to the 250 ms backend timeout: after
+ADR-013 the breaker no longer opened, but single calls still timed out at
+peaks and leaked degraded responses (317 and 1,336 in two of three runs).
+Compose now uses 16 (about 35 ms), which also stays below
+`REDIS_MAX_CONNECTIONS`, so an admitted request never waits for a connection. Shed requests count in `http_requests_shed_total`.
 
 uvicorn's own `--limit-concurrency` was rejected: it counts open *connections*,
 and a client with many keep-alive connections (k6, any connection-pooling proxy)

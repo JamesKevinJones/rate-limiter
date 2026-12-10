@@ -146,7 +146,7 @@ jobs:
             echo "breaker opens: $(q 'sum(rate_limit_circuit_opens_total) or vector(0)')"
             echo "shed: $(q 'sum(http_requests_shed_total) or vector(0)')"
             echo; echo "CPU % during k6 (container: mean / max over 5 s samples):"
-            awk '{gsub("%","",$2); n[$1]++; s[$1]+=$2; if ($2>m[$1]) m[$1]=$2} END {for (c in n) printf "%s: %.0f / %.0f\n", c, s[c]/n[c], m[c]}' results/cpu.txt 2>/dev/null | sort
+            awk '{gsub("%","",$2); n[$1]++; s[$1]+=$2; if ($2+0>m[$1]+0) m[$1]=$2+0} END {for (c in n) printf "%s: %.0f / %.0f\n", c, s[c]/n[c], m[c]}' results/cpu.txt 2>/dev/null | sort
           } | tee results/server-side.md # own file: benchmark.md belongs to the k6 container's uid
       - name: Publish results
         if: always()
