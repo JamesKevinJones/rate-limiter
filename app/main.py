@@ -69,6 +69,7 @@ def create_app(
     breaker_min_calls=int(os.getenv("RATE_LIMIT_BREAKER_MIN_CALLS", "20")),
     breaker_window_seconds=float(os.getenv("RATE_LIMIT_BREAKER_WINDOW", "10")),
     breaker_reset_seconds=float(os.getenv("RATE_LIMIT_BREAKER_RESET", "5")),
+    breaker_consecutive_failures=int(os.getenv("RATE_LIMIT_BREAKER_CONSECUTIVE_FAILURES", "5")),
   )
 
   if backend is None:

@@ -41,6 +41,7 @@ class RateLimiter:
       min_calls=self._config.breaker_min_calls,
       window_seconds=self._config.breaker_window_seconds,
       reset_seconds=self._config.breaker_reset_seconds,
+      consecutive_failures=self._config.breaker_consecutive_failures,
     )
     self.fallback_count = 0
 

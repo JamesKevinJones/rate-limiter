@@ -80,7 +80,7 @@ def test_correlated_timeout_burst_in_a_busy_window_does_not_open() -> None:
 
 def test_outage_opens_as_soon_as_min_calls_fail() -> None:
   clock = FakeClock()
-  breaker = breaker_at(clock)
+  breaker = breaker_at(clock, consecutive_failures=0)  # rate rule alone
   for _ in range(19):
     breaker.record_failure()
   assert breaker.state == "closed"  # too few calls to judge
@@ -91,7 +91,7 @@ def test_outage_opens_as_soon_as_min_calls_fail() -> None:
 
 def test_failure_rate_threshold_is_inclusive_and_respected() -> None:
   clock = FakeClock()
-  breaker = breaker_at(clock)
+  breaker = breaker_at(clock, consecutive_failures=0)  # rate rule alone
   for _ in range(11):
     breaker.record_success()
   for _ in range(10):
@@ -159,6 +159,53 @@ def test_breaker_abandoned_trial_does_not_wedge() -> None:
   assert breaker.allow_request() is True  # trial starts, never reports (cancelled)
   clock.now = 10.0
   assert breaker.allow_request() is True
+
+
+def test_late_success_does_not_close_an_open_breaker() -> None:
+  # A request that started before the breaker opened can still succeed after it.
+  # That proves nothing about the backend now; only a half-open trial may close it.
+  clock = FakeClock()
+  breaker = breaker_at(clock, min_calls=1)
+  breaker.record_failure()
+  assert breaker.state == "open"
+  breaker.record_success()
+  assert breaker.state == "open"
+  assert breaker.allow_request() is False
+
+
+def test_low_traffic_outage_opens_on_consecutive_failures() -> None:
+  # Below min_calls the rate rule never fires, so a dead Redis at 1 req/s would
+  # cost every request the full backend timeout. A short consecutive run opens it.
+  clock = FakeClock()
+  breaker = breaker_at(clock, consecutive_failures=5)
+  for i in range(4):
+    clock.now = float(i)
+    breaker.record_failure()
+  assert breaker.state == "closed"
+  breaker.record_failure()
+  assert breaker.state == "open"
+
+
+def test_success_resets_the_consecutive_count() -> None:
+  clock = FakeClock()
+  breaker = breaker_at(clock, consecutive_failures=5)
+  for _ in range(4):
+    breaker.record_failure()
+  breaker.record_success()
+  for _ in range(4):
+    breaker.record_failure()
+  assert breaker.state == "closed"
+
+
+def test_consecutive_rule_is_off_once_the_window_is_busy() -> None:
+  # At volume the rate rule decides alone: a correlated timeout burst is not an outage.
+  clock = FakeClock()
+  breaker = breaker_at(clock, consecutive_failures=5)
+  for _ in range(100):
+    breaker.record_success()
+  for _ in range(30):
+    breaker.record_failure()
+  assert breaker.state == "closed"
 
 
 def test_invalid_parameters_are_rejected() -> None:
@@ -272,3 +319,9 @@ async def test_readyz_reflects_backend() -> None:
     assert not_ready.headers["content-type"] == "application/problem+json"
     # Liveness never depends on the backend.
     assert (await client.get("/healthz")).status_code == 200
+
+
+def test_consecutive_failures_flows_from_env_to_the_breaker(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+  monkeypatch.setenv("RATE_LIMIT_BREAKER_CONSECUTIVE_FAILURES", "3")
+  app = create_app(use_redis=False)
+  assert app.state.limiter.breaker.consecutive_failures == 3
