@@ -23,7 +23,7 @@ project is about the parts a tutorial limiter skips:
 
 ```mermaid
 flowchart LR
-  client([Client]) -->|X-API-Key / IP| lb{{Docker DNS}}
+  client([Client]) -->|allow-listed X-API-Key, else IP| lb{{Docker DNS}}
   lb --> a1[API replica 1]
   lb --> a2[API replica 2]
   subgraph api [FastAPI process]
@@ -117,7 +117,7 @@ python -m uvicorn app.main:app
 | `GET /api/resource` | yes | The protected demo endpoint |
 | `GET /healthz` | no | Liveness, always 200 while the process runs |
 | `GET /readyz` | no | 200 if Redis answers PING, else 503 problem+json |
-| `GET /metrics` | no | Prometheus exposition |
+| `GET /metrics` | no | Prometheus exposition; only exists with `METRICS_ENABLED=true` (on in compose, off by default) |
 | `GET /api/config` | no | Active strategy, limits, backend, failure mode |
 
 Response headers: `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After`
@@ -171,13 +171,15 @@ tests/               unit; tests/integration = Testcontainers
 
 ## Limitations
 
-- Client identity trusts `X-Forwarded-For`. It's safe behind a proxy that
-  overwrites the header, but not when the API is exposed directly (ADR-010, fix planned).
+- Identity is an allow-listed `X-API-Key` (`RATE_LIMIT_API_KEYS`), else the client IP.
+  `X-Forwarded-For` counts only from `TRUSTED_PROXIES`. Keys come from an env var, not
+  a key store (ADR-010).
 - The breaker is per process, so each replica discovers a Redis outage on its own.
 - One Redis is a single point of failure for the shared limit. Failure mode decides
   what that costs. Redis Cluster works (one key per script), but it isn't tested here.
 - The Vercel demo runs the in-memory backend: it's one serverless instance, so its
-  limits aren't shared or durable.
+  limits aren't shared or durable. With no fixed proxy list, visitors there share
+  one bucket.
 
 ## Licence
 

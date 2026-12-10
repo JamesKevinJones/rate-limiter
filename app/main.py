@@ -14,7 +14,7 @@ from rate_limiter.backends.base import RateLimitBackend
 from rate_limiter.backends.memory import InMemoryBackend
 from rate_limiter.config import FailureMode, RateLimitConfig, Strategy
 from rate_limiter.limiter import RateLimiter
-from rate_limiter.middleware import RateLimitMiddleware
+from rate_limiter.middleware import RateLimitMiddleware, make_key_func, parse_networks
 from rate_limiter.observability import RequestContextMiddleware, configure_logging
 from rate_limiter.problem import problem_body
 from rate_limiter.tracing import instrument_app, shutdown_tracing
@@ -25,7 +25,6 @@ EXEMPT_PATHS = {
   "/health",
   "/healthz",
   "/readyz",
-  "/metrics",
   "/api/config",
   "/docs",
   "/redoc",
@@ -39,6 +38,10 @@ def _env_bool(name: str, default: str = "false") -> bool:
   return os.getenv(name, default).lower() in {"1", "true", "yes"}
 
 
+def _env_list(name: str) -> list[str]:
+  return [v.strip() for v in os.getenv(name, "").split(",") if v.strip()]
+
+
 def create_app(
   max_requests: int | None = None,
   window_seconds: int | None = None,
@@ -47,6 +50,9 @@ def create_app(
   strategy: str | None = None,
   failure_mode: str | None = None,
   backend: RateLimitBackend | None = None,
+  api_keys: list[str] | None = None,
+  trusted_proxies: list[str] | None = None,
+  metrics_enabled: bool | None = None,
 ) -> FastAPI:
   config = RateLimitConfig(
     max_requests=max_requests if max_requests is not None else int(os.getenv("RATE_LIMIT_MAX", "10")),
@@ -80,6 +86,13 @@ def create_app(
       backend = InMemoryBackend()
 
   limiter = RateLimiter(backend, config)
+  if metrics_enabled is None:
+    metrics_enabled = _env_bool("METRICS_ENABLED")
+  exempt = EXEMPT_PATHS | ({"/metrics"} if metrics_enabled else set())
+  key_func = make_key_func(
+    api_keys if api_keys is not None else _env_list("RATE_LIMIT_API_KEYS"),
+    parse_networks(trusted_proxies if trusted_proxies is not None else _env_list("TRUSTED_PROXIES")),
+  )
 
   @asynccontextmanager
   async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -102,7 +115,7 @@ def create_app(
 
   app = FastAPI(title="Rate Limiter", lifespan=lifespan)
   app.state.limiter = limiter
-  app.add_middleware(RateLimitMiddleware, limiter=limiter, exempt_paths=EXEMPT_PATHS)
+  app.add_middleware(RateLimitMiddleware, limiter=limiter, key_func=key_func, exempt_paths=exempt)
   # Added last = outermost, so 429/503 responses also get a request ID and an access log.
   app.add_middleware(RequestContextMiddleware)
   instrument_app(app)
@@ -136,9 +149,12 @@ def create_app(
     )
     return Response(body, status_code=503, media_type="application/problem+json")
 
-  @app.get("/metrics", include_in_schema=False)
-  async def prometheus_metrics() -> Response:
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+  if metrics_enabled:
+    # Off by default: an unauthenticated, unthrottled /metrics should only exist
+    # where the network is private (compose, CI), never on the public demo.
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics() -> Response:
+      return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
   @app.get("/api/config")
   async def api_config() -> dict[str, int | str]:

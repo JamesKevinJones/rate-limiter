@@ -32,6 +32,12 @@ services:
       RATE_LIMIT_WINDOW: ${RATE_LIMIT_WINDOW:-60}
       RATE_LIMIT_STRATEGY: ${RATE_LIMIT_STRATEGY:-sliding_window}
       RATE_LIMIT_FAILURE_MODE: ${RATE_LIMIT_FAILURE_MODE:-open}
+      # Only these X-API-Key values get their own bucket; anything else is keyed by IP.
+      RATE_LIMIT_API_KEYS: ${RATE_LIMIT_API_KEYS:-}
+      # X-Forwarded-For is honoured only from these peers. Empty = never.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      # Private network only: Prometheus scrapes it; the port is bound to 127.0.0.1.
+      METRICS_ENABLED: "true"
       OTEL_SERVICE_NAME: rate-limiter
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     depends_on:

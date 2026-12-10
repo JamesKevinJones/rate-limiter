@@ -16,8 +16,11 @@ import { Counter } from "k6/metrics";
 const BASE_URL = __ENV.BASE_URL || "http://localhost:8000";
 const LIMIT = Number(__ENV.LIMIT || 1000);
 const DURATION = __ENV.DURATION || "30s";
-const RUN_ID = __ENV.RUN_ID || `${Date.now()}`;
-const HOT_KEY = `hot-${RUN_ID}`;
+// These keys must be in the API's RATE_LIMIT_API_KEYS allow-list: unlisted keys
+// are ignored and every VU would share k6's one IP bucket. CI generates the list:
+//   bench-hot,bench-tenant-1,...,bench-tenant-500 (k6 numbers VUs 1-500 across both scenarios)
+// Use a fresh stack (or wait one window) between runs: the keys are fixed.
+const HOT_KEY = "bench-hot";
 const OUT_DIR = __ENV.OUT_DIR || ".";
 
 const hotAllowed = new Counter("hot_key_allowed");
@@ -82,7 +85,7 @@ export function contention() {
 
 export function multiTenant() {
   const res = http.get(`${BASE_URL}/api/resource`, {
-    headers: { "X-API-Key": `tenant-${RUN_ID}-${__VU}` },
+    headers: { "X-API-Key": `bench-tenant-${__VU}` },
   });
   record(res, false);
 }

@@ -97,7 +97,10 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Start the stack (one command)
-        run: docker compose up -d --build --wait --wait-timeout 120
+        run: |
+          # k6 keys must be allow-listed, or the API keys them all by k6's one IP.
+          export RATE_LIMIT_API_KEYS="bench-hot,$(seq -f 'bench-tenant-%g' 1 500 | paste -sd, -)"
+          docker compose up -d --build --wait --wait-timeout 120
       - name: Check observability wiring
         run: |
           # Both API replicas are scraped.
@@ -117,7 +120,7 @@ jobs:
           docker run --rm --network rate-limiter_default \
             -v "$PWD/benchmarks:/bench:ro" -v "$PWD/results:/results" \
             grafana/k6:1.8.3 run \
-            -e BASE_URL=http://api:8000 -e LIMIT=${RATE_LIMIT_MAX} -e RUN_ID=${GITHUB_RUN_ID} -e OUT_DIR=/results \
+            -e BASE_URL=http://api:8000 -e LIMIT=${RATE_LIMIT_MAX} -e OUT_DIR=/results \
             /bench/k6-load-test.js
       - name: Limiter overhead and Redis latency from Prometheus
         if: always()

@@ -49,8 +49,23 @@ async def test_fallback_metric_and_breaker_gauge(mode: str) -> None:
   assert sample("rate_limit_circuit_state") == 2
 
 
+async def test_metrics_endpoint_is_off_by_default() -> None:
+  app = create_app(use_redis=False)
+  async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    assert (await client.get("/metrics")).status_code == 404
+
+
+async def test_metrics_enabled_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setenv("METRICS_ENABLED", "true")
+  app = create_app(use_redis=False)
+  async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    response = await client.get("/metrics")
+  assert response.status_code == 200
+  assert "rate_limit_requests_total" in response.text
+
+
 async def test_metrics_endpoint_exposes_red_and_limiter_series() -> None:
-  app = create_app(max_requests=5, use_redis=False)
+  app = create_app(max_requests=5, use_redis=False, metrics_enabled=True)
   async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
     await client.get("/api/resource")
     response = await client.get("/metrics")

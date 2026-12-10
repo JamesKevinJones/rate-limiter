@@ -144,7 +144,13 @@ async def test_health_endpoint_is_exempt(client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_api_key_takes_precedence_over_ip(client: AsyncClient) -> None:
+async def test_api_key_takes_precedence_over_ip() -> None:
+  app = create_app(max_requests=3, window_seconds=60, use_redis=False, api_keys=["key-a", "key-b"])
+  async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    await _assert_key_isolation(client)
+
+
+async def _assert_key_isolation(client: AsyncClient) -> None:
   for _ in range(3):
     response = await client.get("/api/resource", headers={"X-API-Key": "key-a"})
     assert response.status_code == 200

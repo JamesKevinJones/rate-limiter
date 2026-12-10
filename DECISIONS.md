@@ -149,9 +149,12 @@ shutdown completes. CI also stops the built container and checks its logs.
   from the caller only if it matches `[A-Za-z0-9._-]{1,128}` so it can't inject
   into logs), `trace_id`, status and `duration_ms`.
 
-**Trade-off.** `/metrics` is unauthenticated and on the same port. That is fine
-inside a private network. On a public deployment, put it behind the ingress or a
-separate port.
+**Trade-off.** `/metrics` is unauthenticated and unthrottled, so it is **off by
+default**. It exists only when `METRICS_ENABLED=true`, which compose and CI set,
+because there the port is private (bound to `127.0.0.1`, scraped over the
+Docker network). The public Vercel demo leaves it unset, so `/metrics` returns
+404 there. A deployment that needs it in public should serve it on a separate
+port or behind the ingress, not just switch the flag on.
 
 ---
 
@@ -187,11 +190,40 @@ doesn't depend on hardware.
 
 ---
 
-## ADR-010 (Open): Client identity trusts `X-Forwarded-For`
+## ADR-010: Clients don't choose their own identity
 
-The key is `X-API-Key`, else the first `X-Forwarded-For` hop, else the socket IP.
-`X-Forwarded-For` is trusted as sent, so a client that talks to the API directly
-can rotate it to escape its limit. Behind a proxy that overwrites the header
-(Vercel and most ingresses do), this is safe. Directly exposed, it is not.
-Planned fix: a `TRUSTED_PROXIES` setting that honours the header only from
-listed proxy addresses.
+**Context.** The limiter is only as good as its key. The first version keyed on
+any `X-API-Key` the caller sent, else the first `X-Forwarded-For` hop, else the
+socket IP. Both headers are written by the client, so a caller could send a fresh
+random key (or a fresh fake IP) with every request and never be throttled.
+
+**Options.**
+1. Trust the headers. That's the bypass above.
+2. Ignore both headers and always use the socket IP. That's safe, but behind any
+   proxy every user shares the proxy's bucket, and real API keys get no bucket
+   of their own.
+3. **Trust each header only from a source that can vouch for it.**
+
+**Decision.** Option 3:
+- **API keys:** only values listed in `RATE_LIMIT_API_KEYS` (comma-separated) get
+  their own bucket. An unlisted or missing key falls back to the client IP. It is
+  not rejected, because the limiter limits and doesn't authenticate, but it can't
+  buy a fresh bucket either.
+- **`X-Forwarded-For`:** honoured only when the socket peer is inside
+  `TRUSTED_PROXIES` (IPs or CIDRs; empty means never). The header is then read
+  right to left, and the first hop that isn't itself a trusted proxy is the
+  client. Hops further left were written by the client, so they are never used.
+
+**Trade-offs.**
+- Keys live in an env var, so adding a customer means a restart or redeploy. A
+  real multi-tenant service would look keys up in a store (or verify a signed
+  token) instead. That's out of scope here.
+- On the Vercel demo the proxy addresses aren't a fixed list, so
+  `TRUSTED_PROXIES` stays empty, and every visitor shares the bucket of the edge
+  address the function sees. The demo shows the mechanism, not per-user fairness.
+- The k6 benchmark sends `bench-hot` and `bench-tenant-1..500`, which CI puts in
+  the allow-list. Without them, every VU would collapse into k6's single IP bucket.
+
+**Evidence.** `tests/test_identity.py`: random keys are limited by IP, listed keys
+get their own bucket, `X-Forwarded-For` is ignored from an untrusted peer and used
+from a trusted one, and spoofed left-hand hops are ignored.
