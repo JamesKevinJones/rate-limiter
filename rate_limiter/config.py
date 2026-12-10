@@ -22,6 +22,7 @@ class RateLimitConfig:
   breaker_min_calls: int = 20
   breaker_window_seconds: float = 10.0
   breaker_reset_seconds: float = 5.0
+  breaker_consecutive_failures: int = 5
 
   def __post_init__(self) -> None:
     if self.max_requests < 1:

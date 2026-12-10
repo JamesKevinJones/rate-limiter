@@ -92,9 +92,12 @@ limiter would turn a Redis outage into a full API outage.
 default 250 ms). The breaker opens when at least `RATE_LIMIT_BREAKER_FAILURE_RATE`
 (default 50%) of the calls in the last `RATE_LIMIT_BREAKER_WINDOW` seconds (default
 10) failed, once at least `RATE_LIMIT_BREAKER_MIN_CALLS` (default 20) were made.
+Below that volume, `RATE_LIMIT_BREAKER_CONSECUTIVE_FAILURES` (default 5) failures
+in a row also open it (ADR-014).
 Then the backend is not called at all for `RATE_LIMIT_BREAKER_RESET` seconds.
 After that, one trial request decides whether it closes again, and a successful
-trial starts from a clean window. While degraded:
+trial starts from a clean window. Only that trial can close it: a request that
+was admitted before the breaker opened and succeeds afterwards is ignored. While degraded:
 - `RATE_LIMIT_FAILURE_MODE=open` allows the request and marks it `x-ratelimit-degraded: fail-open`.
 - `RATE_LIMIT_FAILURE_MODE=closed` returns `503` problem+json with a `Retry-After` equal to the breaker reset.
 
@@ -279,9 +282,11 @@ opened and the limiter switched itself off precisely under load.
 3. Add think time to k6. That changes the question instead of answering it.
 4. **Shed load:** refuse work the process can't do in time, cheaply and early.
 
-**Decision.** Option 4. `LoadShedMiddleware` is the outermost middleware. Past
+**Decision.** Option 4. `LoadShedMiddleware` sits outside the limiter. Past
 `MAX_IN_FLIGHT` requests in flight it answers `503`, `Retry-After: 1`,
-`X-Load-Shed: 1` (problem+json), before any logging, limiter or Redis work.
+`X-Load-Shed: 1` (problem+json), before any limiter or Redis work.
+*Amended (ADR-014):* it first sat outside the request-context layer too, which
+left shed responses out of the access log and the RED metrics.
 Health probes are exempt. It's off by default (`0`). The value is sized from
 measured CPU, not guessed: a replica serves about 450 req/s on one core (about
 2.2 ms of CPU per request), so a newly admitted request can queue behind about
@@ -346,3 +351,50 @@ calls, like before.
 stays closed, so those requests fall back one by one, each after the full
 timeout. A consecutive count would have opened sooner. The rate threshold is a
 setting, and 50% is the usual starting point.
+
+---
+
+## ADR-014: Follow-ups from the PR #1 review
+
+**Context.** The final review of PR #1 left nine small findings. None blocked the
+merge. This records what changed for each and what was accepted instead.
+
+**Decisions.**
+
+1. *A late success closed an open breaker.* A request admitted while the breaker
+   was closed could succeed after it opened and close it again, skipping the
+   half-open trial. Successes are now ignored while open.
+2. *The breaker never opened below `min_calls`.* At low traffic (under 20 calls
+   per 10 s) the rate rule can't judge, so a dead Redis cost every request the full
+   250 ms timeout. Below `min_calls`, 5 consecutive failures now open it. At volume
+   the rate rule decides alone, so ADR-013's correlated-timeout burst still doesn't
+   open it.
+3. *`RATE_LIMIT_DEMO_KEYS` was unbounded.* It's now 0 to 1000; anything else fails
+   at startup instead of building a huge set.
+4. *Shed 503s were invisible to the RED metrics and the access log.* The
+   request-context middleware is now outermost, so every response, including
+   shed ones, gets `X-Request-ID`, an access-log line and a `http_requests_total`
+   sample. The cost is one ID and one log line per shed request; the limiter and
+   Redis are still skipped.
+5. *429s and shed 503s were labelled `route="unmatched"`.* They're answered before
+   the router sets the route, so the template is now matched from the app's routes.
+   Unknown paths stay `unmatched`, which keeps cardinality bounded.
+6. *Unhandled errors lost `X-Request-ID`.* Starlette's error middleware sits outside
+   ours and sent the 500. The request-context layer now logs the exception and answers
+   with a problem+json 500 that carries the ID, without the exception text.
+7. *The k6 gate assumed sliding window.* A token bucket refills during the run, so
+   "exactly LIMIT" would fail a correct limiter. k6 now takes `STRATEGY` and `WINDOW`
+   and, for the token bucket, accepts LIMIT up to LIMIT plus the refill for the run
+   length plus one second. CI pins `RATE_LIMIT_STRATEGY` and passes it to both. Only
+   the sliding-window path runs in CI.
+8. *This file moved to `docs/DECISIONS.md`*, next to the rest of the project docs.
+
+**Accepted, not changed.**
+
+9. *A timeout can still consume quota.* When `asyncio.wait_for` gives up, the Lua
+   script may already have run in Redis, so the slot is spent even though the
+   request got the fallback answer. In fail-open mode the request is allowed anyway.
+   In fail-closed mode the client is denied and loses one slot. Avoiding it would need
+   an idempotency key per request and a second round trip to refund it, which costs more
+   than the slot. It only happens at the timeout boundary, which the breaker and
+   shedding exist to keep rare.

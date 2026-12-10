@@ -38,7 +38,7 @@ flowchart LR
   a1 & a2 -->|OTLP| jaeger[(Jaeger)]
 ```
 
-Design decisions and their trade-offs are in [DECISIONS.md](DECISIONS.md). The short version:
+Design decisions and their trade-offs are in [docs/DECISIONS.md](docs/DECISIONS.md). The short version:
 
 - **Atomic Lua via `EVALSHA`.** Scripts are loaded once with `SCRIPT LOAD`. After
   a Redis restart (`NOSCRIPT`) they reload and retry automatically (ADR-001).

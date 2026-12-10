@@ -44,8 +44,8 @@ async def test_fallback_metric_and_breaker_gauge(mode: str) -> None:
   async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
     for _ in range(25):
       await client.get("/api/resource")
-  # Default policy: judge after 20 calls; all failed, so it opens and short-circuits.
-  assert sample("rate_limit_fallback_total", reason="backend_error", mode=mode) - before == 20
+  # Default policy below 20 calls: 5 failures in a row open it, then it short-circuits.
+  assert sample("rate_limit_fallback_total", reason="backend_error", mode=mode) - before == 5
   assert sample("rate_limit_circuit_state") == 2
 
 
@@ -106,6 +106,6 @@ async def test_breaker_opens_and_backend_error_types_are_counted() -> None:
   async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
     for _ in range(25):
       await client.get("/api/resource")
-  # Twenty ConnectionErrors (redis' subclass name) open the breaker exactly once.
+  # Five ConnectionErrors (redis' subclass name) in a row open the breaker exactly once.
   assert sample("rate_limit_circuit_opens_total") - opens_before == 1
-  assert sample("rate_limit_backend_errors_total", error="ConnectionError") - errors_before == 20
+  assert sample("rate_limit_backend_errors_total", error="ConnectionError") - errors_before == 5

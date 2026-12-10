@@ -34,6 +34,9 @@ EXEMPT_PATHS = {
 
 logger = logging.getLogger("rate_limiter.app")
 
+# Demo keys are built into a set at startup; a typo like 1000000 should fail fast.
+MAX_DEMO_KEYS = 1000
+
 
 def _env_bool(name: str, default: str = "false") -> bool:
   return os.getenv(name, default).lower() in {"1", "true", "yes"}
@@ -69,6 +72,7 @@ def create_app(
     breaker_min_calls=int(os.getenv("RATE_LIMIT_BREAKER_MIN_CALLS", "20")),
     breaker_window_seconds=float(os.getenv("RATE_LIMIT_BREAKER_WINDOW", "10")),
     breaker_reset_seconds=float(os.getenv("RATE_LIMIT_BREAKER_RESET", "5")),
+    breaker_consecutive_failures=int(os.getenv("RATE_LIMIT_BREAKER_CONSECUTIVE_FAILURES", "5")),
   )
 
   if backend is None:
@@ -105,6 +109,8 @@ def create_app(
   exempt = EXEMPT_PATHS | ({"/metrics"} if metrics_enabled else set())
   if demo_keys is None:
     demo_keys = int(os.getenv("RATE_LIMIT_DEMO_KEYS", "0"))
+  if not 0 <= demo_keys <= MAX_DEMO_KEYS:
+    raise ValueError(f"RATE_LIMIT_DEMO_KEYS must be 0..{MAX_DEMO_KEYS}, got {demo_keys}")
   # Public demo keys (ADR-010): the dashboard gives each visitor one of
   # demo-1..demo-N, so visitors get separate buckets. Off unless N > 0.
   listed_keys = [
@@ -138,9 +144,7 @@ def create_app(
   app = FastAPI(title="Rate Limiter", lifespan=lifespan)
   app.state.limiter = limiter
   app.add_middleware(RateLimitMiddleware, limiter=limiter, key_func=key_func, exempt_paths=exempt)
-  # Added after the limiter = outside it, so 429/503 responses also get a request ID and an access log.
-  app.add_middleware(RequestContextMiddleware)
-  # Outermost of ours: a shed request costs no logging, limiter or Redis work (ADR-012).
+  # Shed before the limiter: a shed request costs no limiter or Redis work (ADR-012).
   if max_in_flight is None:
     max_in_flight = int(os.getenv("MAX_IN_FLIGHT", "0"))
   app.add_middleware(
@@ -148,6 +152,9 @@ def create_app(
     max_in_flight=max_in_flight,
     exempt_paths=frozenset({"/healthz", "/readyz", "/health", "/metrics"}),
   )
+  # Outermost of ours, so every response (429, fail-closed 503, shed 503, 500) gets
+  # a request ID, an access log line and the RED metrics (ADR-014).
+  app.add_middleware(RequestContextMiddleware)
   instrument_app(app)
   if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

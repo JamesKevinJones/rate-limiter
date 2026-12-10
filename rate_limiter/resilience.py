@@ -25,6 +25,11 @@ class CircuitBreaker:
   stall times out every in-flight call at once, which a consecutive count reads
   as an outage. Single event loop only: no locking, state changes happen
   between awaits.
+
+  Below `min_calls` the rate rule can't judge, so a dead backend at low traffic
+  would make every request wait out the timeout. There, `consecutive_failures`
+  failures in a row also open it (0 disables). At volume the rate rule alone
+  decides.
   """
 
   def __init__(
@@ -33,6 +38,7 @@ class CircuitBreaker:
     min_calls: int = 20,
     window_seconds: float = 10.0,
     reset_seconds: float = 5.0,
+    consecutive_failures: int = 5,
     clock: Callable[[], float] = time.monotonic,
   ) -> None:
     if not 0 < failure_rate <= 1:
@@ -41,14 +47,18 @@ class CircuitBreaker:
       raise ValueError("min_calls must be >= 1")
     if window_seconds <= 0:
       raise ValueError("window_seconds must be > 0")
+    if consecutive_failures < 0:
+      raise ValueError("consecutive_failures must be >= 0")
     self.failure_rate = failure_rate
     self.min_calls = min_calls
     self.window_seconds = window_seconds
     self.reset_seconds = reset_seconds
+    self.consecutive_failures = consecutive_failures
     self._clock = clock
     self.state: State = "closed"
     self._calls: deque[tuple[float, bool]] = deque()  # (time, failed)
     self._failures = 0
+    self._consecutive = 0
     self._opened_at = 0.0
     self._trial_started_at: float | None = None
 
@@ -70,8 +80,13 @@ class CircuitBreaker:
     return True
 
   def record_success(self) -> None:
+    if self.state == "open":
+      # A request admitted before the breaker opened, finishing late. It says
+      # nothing about the backend now; only a half-open trial may close it.
+      return
     self._trial_started_at = None
-    if self.state != "closed":
+    self._consecutive = 0
+    if self.state == "half_open":
       # Recovered: judge from a clean window, not pre-outage failures.
       self._calls.clear()
       self._failures = 0
@@ -84,11 +99,13 @@ class CircuitBreaker:
       self._open()
       return
     self._record(failed=True)
-    if (
-      self.state == "closed"
-      and len(self._calls) >= self.min_calls
-      and self._failures >= self.failure_rate * len(self._calls)
-    ):
+    self._consecutive += 1
+    if self.state != "closed":
+      return
+    if len(self._calls) >= self.min_calls:
+      if self._failures >= self.failure_rate * len(self._calls):
+        self._open()
+    elif self.consecutive_failures and self._consecutive >= self.consecutive_failures:
       self._open()
 
   def _record(self, failed: bool) -> None:
@@ -101,6 +118,7 @@ class CircuitBreaker:
       self._failures -= old_failed
 
   def _open(self) -> None:
+    self._consecutive = 0
     self._opened_at = self._clock()
     self._transition("open")
     metrics.BREAKER_OPENS.inc()
