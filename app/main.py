@@ -70,16 +70,25 @@ def create_app(
     if use_redis is None:
       use_redis = _env_bool("USE_REDIS")
     if use_redis:
-      from redis.asyncio import Redis
+      from redis.asyncio import BlockingConnectionPool, Redis
 
       from rate_limiter.backends.redis_backend import RedisBackend
 
       url = redis_url or os.getenv("REDIS_URL") or "redis://localhost:6379/0"
       backend = RedisBackend(
-        Redis.from_url(
-          url,
-          socket_timeout=config.backend_timeout_seconds,
-          socket_connect_timeout=config.backend_timeout_seconds,
+        Redis(
+          # Blocking pool: past max_connections a caller waits for a free
+          # connection instead of getting MaxConnectionsError. The default
+          # non-blocking pool raised at 100 in-flight calls, which tripped the
+          # breaker into fail-open under load (ADR-011). The limiter's own
+          # timeout still bounds the wait.
+          connection_pool=BlockingConnectionPool.from_url(
+            url,
+            max_connections=int(os.getenv("REDIS_MAX_CONNECTIONS", "64")),
+            timeout=config.backend_timeout_seconds,
+            socket_timeout=config.backend_timeout_seconds,
+            socket_connect_timeout=config.backend_timeout_seconds,
+          )
         )
       )
     else:
