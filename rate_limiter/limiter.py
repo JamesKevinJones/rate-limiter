@@ -90,6 +90,8 @@ class RateLimiter:
         ),
         timeout=self._config.backend_timeout_seconds,
       )
+    # On a timeout the script may already have run in Redis, so the slot can be
+    # spent even though this request gets the fallback answer (ADR-014, item 9).
     except BACKEND_ERRORS as exc:
       metrics.BACKEND_ERRORS.labels(type(exc).__name__).inc()
       self._breaker.record_failure()

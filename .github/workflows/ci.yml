@@ -81,6 +81,8 @@ jobs:
     env:
       RATE_LIMIT_MAX: "1000"
       RATE_LIMIT_WINDOW: "60"
+      # Passed to both the stack and k6: the hot-key gate depends on it.
+      RATE_LIMIT_STRATEGY: sliding_window
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Runner specs (benchmark numbers are only meaningful with these)
@@ -124,7 +126,8 @@ jobs:
           docker run --rm --name k6 --network rate-limiter_default \
             -v "$PWD/benchmarks:/bench:ro" -v "$PWD/results:/results" \
             grafana/k6:1.8.3 run \
-            -e BASE_URL=http://api:8000 -e LIMIT=${RATE_LIMIT_MAX} -e OUT_DIR=/results \
+            -e BASE_URL=http://api:8000 -e LIMIT=${RATE_LIMIT_MAX} -e WINDOW=${RATE_LIMIT_WINDOW} \
+            -e STRATEGY=${RATE_LIMIT_STRATEGY} -e OUT_DIR=/results \
             /bench/k6-load-test.js
       - name: Limiter overhead and Redis latency from Prometheus
         if: always()

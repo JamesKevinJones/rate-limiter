@@ -3,12 +3,16 @@
 //   contention    250 VUs, all on ONE key  -> proves no over-admission across replicas
 //   multi_tenant  250 VUs, one key per VU  -> throughput and latency with little denial
 //
-// The contention check is exact: the run (30 s) is shorter than the window (60 s),
-// so a correct sliding-window limiter admits exactly LIMIT requests for the hot key,
-// however many replicas and connections race for it. More is a race; fewer is a bug too.
+// The contention check depends on the strategy (STRATEGY, default sliding_window):
+//   sliding_window  exact. The run (30 s) is shorter than the window (60 s), so a correct
+//                   limiter admits exactly LIMIT for the hot key, however many replicas
+//                   and connections race for it. More is a race; fewer is a bug too.
+//   token_bucket    a range. The bucket starts full (LIMIT) and refills LIMIT per WINDOW,
+//                   so the hot key may also get the tokens that refill during the run:
+//                   LIMIT <= allowed <= LIMIT + ceil(LIMIT * (run + 1 s) / WINDOW).
 //
 // Run (inside the compose network, see .github/workflows/ci.yml):
-//   k6 run -e BASE_URL=http://api:8000 -e LIMIT=1000 benchmarks/k6-load-test.js
+//   k6 run -e BASE_URL=http://api:8000 -e LIMIT=1000 -e WINDOW=60 benchmarks/k6-load-test.js
 import http from "k6/http";
 import { check, sleep } from "k6";
 import { Counter } from "k6/metrics";
@@ -16,6 +20,25 @@ import { Counter } from "k6/metrics";
 const BASE_URL = __ENV.BASE_URL || "http://localhost:8000";
 const LIMIT = Number(__ENV.LIMIT || 1000);
 const DURATION = __ENV.DURATION || "30s";
+const WINDOW = Number(__ENV.WINDOW || 60);
+const STRATEGY = __ENV.STRATEGY || "sliding_window";
+if (STRATEGY !== "sliding_window" && STRATEGY !== "token_bucket") {
+  throw new Error(`STRATEGY must be sliding_window or token_bucket, got ${STRATEGY}`);
+}
+
+// "30s", "2m", "1m30s" -> seconds.
+function seconds(d) {
+  const re = /(\d+(?:\.\d+)?)(ms|s|m|h)/g;
+  let total = 0;
+  let m;
+  while ((m = re.exec(d)) !== null) total += Number(m[1]) * { ms: 0.001, s: 1, m: 60, h: 3600 }[m[2]];
+  return total;
+}
+
+// Most the hot key may be admitted. The extra second covers requests still in
+// flight when the scenario ends.
+const HOT_MAX =
+  STRATEGY === "token_bucket" ? LIMIT + Math.ceil((LIMIT * (seconds(DURATION) + 1)) / WINDOW) : LIMIT;
 // These keys must be in the API's RATE_LIMIT_API_KEYS allow-list: unlisted keys
 // are ignored and every VU would share k6's one IP bucket. CI generates the list:
 //   bench-hot,bench-tenant-1,...,bench-tenant-500 (k6 numbers VUs 1-500 across both scenarios)
@@ -52,7 +75,7 @@ export const options = {
   },
   thresholds: {
     // Correctness gates.
-    hot_key_allowed: [`count==${LIMIT}`],
+    hot_key_allowed: STRATEGY === "token_bucket" ? [`count>=${LIMIT}`, `count<=${HOT_MAX}`] : [`count==${LIMIT}`],
     degraded_responses: ["count==0"],
     unexpected_status: ["count==0"],
     "shed_responses{scenario:contention}": ["count>=0"],
@@ -120,16 +143,18 @@ export function handleSummary(data) {
     return `| ${s} | 250 | ${n} | ${served} | ${(served / seconds).toFixed(0)} | ${shedN} | ${ms(d.med)} | ${ms(d["p(95)"])} | ${ms(d["p(99)"])} |`;
   });
   const allowed = metric(data, "hot_key_allowed").count || 0;
+  const pass = allowed >= LIMIT && allowed <= HOT_MAX;
+  const expected = HOT_MAX === LIMIT ? `exactly ${LIMIT}` : `${LIMIT}..${HOT_MAX}`;
   const denied = metric(data, "hot_key_denied").count || 0;
   const md = [
     "| Scenario | VUs | Requests | Served (200/429) | Served req/s | Shed (503) | p50 ms | p95 ms | p99 ms |",
     "|---|---|---|---|---|---|---|---|---|",
     ...rows,
     "",
-    `Hot key: limit ${LIMIT}, allowed ${allowed}, denied ${denied}, ` +
+    `Hot key (${STRATEGY}): limit ${LIMIT}, allowed ${allowed}, denied ${denied}, ` +
       `degraded ${metric(data, "degraded_responses").count || 0}, ` +
       `unexpected status ${metric(data, "unexpected_status").count || 0}. ` +
-      `Result: ${allowed === LIMIT ? "PASS (exactly the limit admitted)" : "FAIL"}.`,
+      `Result: ${pass ? `PASS (${expected} admitted)` : `FAIL (expected ${expected})`}.`,
     `Run length ${seconds.toFixed(1)} s.`,
     "",
   ].join("\n");
