@@ -291,6 +291,15 @@ would overstate throughput. The correctness gates are unchanged: the hot key
 must admit exactly the limit, there must be zero degraded responses, and any
 other non-200/429 status fails the run.
 
+**Client model.** The first run with shedding passed (48489113286: hot key
+admitted exactly 1000, 0 degraded), and the next failed with the same code
+(48489604677: 2,148 degraded). k6 retried shed requests instantly, ignoring
+`Retry-After`, and each retry still costs HTTP parsing plus an OTel server span.
+That retry storm kept the CPU saturated and the p99 near the 250 ms timeout. Real
+clients honour `Retry-After`, so the k6 VUs now sleep for it after a shed 503.
+They don't sleep after a 429: the hot-key VUs keep hammering the limit, because
+that contention is what the test measures. The server and the gates are unchanged.
+
 **Trade-off.** Under overload some clients get 503 instead of a slow 200 or 429.
 That's the point: a fast, honest refusal they can retry, instead of a limiter
 that silently stops limiting.

@@ -84,6 +84,10 @@ function record(res, isHot) {
     else if (res.status === 429) hotDenied.add(1);
   }
   check(res, { "200, 429 or shed": (r) => r.status === 200 || r.status === 429 || isShed });
+  // A well-behaved client honours Retry-After on a shed 503 instead of retrying
+  // in a tight loop (ADR-012). 429s are not slept on: the hot-key VUs keep
+  // hammering the limit, which is the contention this test exists to create.
+  if (isShed) sleep(Number(res.headers["Retry-After"]) || 1);
 }
 
 export function contention() {
