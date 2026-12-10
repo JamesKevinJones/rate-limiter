@@ -32,6 +32,10 @@ CHECK_DURATION = Histogram(
   buckets=LATENCY_BUCKETS,
 )
 SCRIPT_RELOADS = Counter("rate_limit_script_reloads_total", "Lua scripts reloaded after NOSCRIPT.")
+BREAKER_OPENS = Counter("rate_limit_circuit_opens_total", "Times the circuit breaker opened.")
+BACKEND_ERRORS = Counter(
+  "rate_limit_backend_errors_total", "Backend calls that failed, by exception type.", ["error"]
+)
 BREAKER_STATE = Gauge("rate_limit_circuit_state", "Circuit breaker: 0 closed, 1 half-open, 2 open.")
 
 HTTP_REQUESTS = Counter("http_requests_total", "HTTP requests.", ["method", "route", "status"])

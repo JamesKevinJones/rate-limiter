@@ -117,7 +117,11 @@ jobs:
       - name: k6 load test
         run: |
           mkdir -p results && chmod 777 results
-          docker run --rm --network rate-limiter_default \
+          # Per-container CPU every 5 s while k6 runs, to see whether the runner saturates.
+          ( while true; do docker stats --no-stream --format '{{.Name}} {{.CPUPerc}}' >> results/cpu.txt; sleep 5; done ) &
+          STATS_PID=$!
+          trap 'kill $STATS_PID 2>/dev/null || true' EXIT
+          docker run --rm --name k6 --network rate-limiter_default \
             -v "$PWD/benchmarks:/bench:ro" -v "$PWD/results:/results" \
             grafana/k6:1.8.3 run \
             -e BASE_URL=http://api:8000 -e LIMIT=${RATE_LIMIT_MAX} -e OUT_DIR=/results \
@@ -136,6 +140,13 @@ jobs:
               echo "| ${m} | ${p50} s | ${p99} s |"
             done
             echo; echo "fallbacks: $(q 'sum(rate_limit_fallback_total) or vector(0)'), script reloads: $(q 'sum(rate_limit_script_reloads_total)')"
+            qa() { curl -fsS --get localhost:9090/api/v1/query --data-urlencode "query=$1" | jq -r '.data.result[] | "\(.metric | to_entries | map("\(.key)=\(.value)") | join(",")): \(.value[1])"'; }
+            echo; echo "fallbacks by reason:"; qa 'sum by (reason, mode) (rate_limit_fallback_total)'
+            echo "backend errors by type:"; qa 'sum by (error) (rate_limit_backend_errors_total)'
+            echo "breaker opens: $(q 'sum(rate_limit_circuit_opens_total) or vector(0)')"
+            echo "shed: $(q 'sum(http_requests_shed_total) or vector(0)')"
+            echo; echo "CPU % during k6 (container: mean / max over 5 s samples):"
+            awk '{gsub("%","",$2); n[$1]++; s[$1]+=$2; if ($2>m[$1]) m[$1]=$2} END {for (c in n) printf "%s: %.0f / %.0f\n", c, s[c]/n[c], m[c]}' results/cpu.txt 2>/dev/null | sort
           } | tee results/server-side.md # own file: benchmark.md belongs to the k6 container's uid
       - name: Publish results
         if: always()

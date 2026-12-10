@@ -70,6 +70,7 @@ class CircuitBreaker:
   def _open(self) -> None:
     self._opened_at = self._clock()
     self._transition("open")
+    metrics.BREAKER_OPENS.inc()
 
   def _transition(self, state: State) -> None:
     logger.warning(

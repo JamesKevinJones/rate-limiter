@@ -87,6 +87,7 @@ class RateLimiter:
         timeout=self._config.backend_timeout_seconds,
       )
     except BACKEND_ERRORS as exc:
+      metrics.BACKEND_ERRORS.labels(type(exc).__name__).inc()
       self._breaker.record_failure()
       logger.warning(
         "rate limit backend error",

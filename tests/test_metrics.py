@@ -95,3 +95,17 @@ async def test_logs_carry_trace_id_inside_a_request(caplog: pytest.LogCaptureFix
   # is emitted inside it and carries its trace ID.
   assert re.fullmatch(r"[0-9a-f]{32}", line["trace_id"])
   assert line["trace_id"] != "0" * 32
+
+
+async def test_breaker_opens_and_backend_error_types_are_counted() -> None:
+  backend = FlakyBackend()
+  backend.down = True
+  app = create_app(failure_mode="open", backend=backend)
+  opens_before = sample("rate_limit_circuit_opens_total")
+  errors_before = sample("rate_limit_backend_errors_total", error="ConnectionError")
+  async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    for _ in range(7):
+      await client.get("/api/resource")
+  # Five ConnectionErrors (redis' subclass name) open the breaker exactly once.
+  assert sample("rate_limit_circuit_opens_total") - opens_before == 1
+  assert sample("rate_limit_backend_errors_total", error="ConnectionError") - errors_before == 5
