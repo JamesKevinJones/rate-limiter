@@ -27,6 +27,10 @@ const hotAllowed = new Counter("hot_key_allowed");
 const hotDenied = new Counter("hot_key_denied");
 const degraded = new Counter("degraded_responses");
 const unexpected = new Counter("unexpected_status");
+// 503 + X-Load-Shed: the server refused at the door because it was at capacity
+// (ADR-012). Counted and reported, not hidden; any other non-200/429 status is
+// still unexpected and fails the run.
+const shed = new Counter("shed_responses");
 
 export const options = {
   // Each new connection picks a random replica from Docker DNS.
@@ -51,6 +55,8 @@ export const options = {
     hot_key_allowed: [`count==${LIMIT}`],
     degraded_responses: ["count==0"],
     unexpected_status: ["count==0"],
+    "shed_responses{scenario:contention}": ["count>=0"],
+    "shed_responses{scenario:multi_tenant}": ["count>=0"],
     // No latency targets are asserted; these only make k6 report per-scenario series.
     "http_req_duration{scenario:contention}": ["p(99)>=0"],
     "http_req_duration{scenario:multi_tenant}": ["p(99)>=0"],
@@ -69,13 +75,15 @@ export function setup() {
 }
 
 function record(res, isHot) {
+  const isShed = res.status === 503 && res.headers["X-Load-Shed"] === "1";
   if (res.headers["X-Ratelimit-Degraded"]) degraded.add(1);
-  if (res.status !== 200 && res.status !== 429) unexpected.add(1);
+  if (isShed) shed.add(1);
+  else if (res.status !== 200 && res.status !== 429) unexpected.add(1);
   if (isHot) {
     if (res.status === 200) hotAllowed.add(1);
     else if (res.status === 429) hotDenied.add(1);
   }
-  check(res, { "200 or 429": (r) => r.status === 200 || r.status === 429 });
+  check(res, { "200, 429 or shed": (r) => r.status === 200 || r.status === 429 || isShed });
 }
 
 export function contention() {
@@ -103,13 +111,15 @@ export function handleSummary(data) {
   const rows = ["contention", "multi_tenant"].map((s) => {
     const d = metric(data, `http_req_duration{scenario:${s}}`);
     const n = metric(data, `http_reqs{scenario:${s}}`).count || 0;
-    return `| ${s} | 250 | ${n} | ${(n / seconds).toFixed(0)} | ${ms(d.med)} | ${ms(d["p(95)"])} | ${ms(d["p(99)"])} |`;
+    const shedN = metric(data, `shed_responses{scenario:${s}}`).count || 0;
+    const served = n - shedN;
+    return `| ${s} | 250 | ${n} | ${served} | ${(served / seconds).toFixed(0)} | ${shedN} | ${ms(d.med)} | ${ms(d["p(95)"])} | ${ms(d["p(99)"])} |`;
   });
   const allowed = metric(data, "hot_key_allowed").count || 0;
   const denied = metric(data, "hot_key_denied").count || 0;
   const md = [
-    "| Scenario | VUs | Requests | req/s | p50 ms | p95 ms | p99 ms |",
-    "|---|---|---|---|---|---|---|",
+    "| Scenario | VUs | Requests | Served (200/429) | Served req/s | Shed (503) | p50 ms | p95 ms | p99 ms |",
+    "|---|---|---|---|---|---|---|---|---|",
     ...rows,
     "",
     `Hot key: limit ${LIMIT}, allowed ${allowed}, denied ${denied}, ` +

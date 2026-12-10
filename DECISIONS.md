@@ -236,3 +236,61 @@ random key (or a fresh fake IP) with every request and never be throttled.
 **Evidence.** `tests/test_identity.py`: random keys are limited by IP, listed keys
 get their own bucket, `X-Forwarded-For` is ignored from an untrusted peer and used
 from a trusted one, and spoofed left-hand hops are ignored.
+
+---
+
+## ADR-011: A blocking Redis pool, so load queues instead of failing open
+
+**Context.** redis-py's default asyncio `ConnectionPool` holds at most 100
+connections and *raises* `MaxConnectionsError` on the 101st concurrent command.
+It doesn't wait. In the first k6 runs each replica had about 250 requests in
+flight, so the excess failed instantly. Five consecutive failures opened the
+breaker (ADR-004), and the limiter failed open on traffic Redis could easily
+have served.
+
+**Decision.** `BlockingConnectionPool` sized by `REDIS_MAX_CONNECTIONS` (default
+64). Callers past the cap wait for a free connection, still bounded by the
+limiter's backend timeout.
+
+**Evidence.** `test_app_redis_backend_survives_more_concurrency_than_pool_size`
+sends 300 concurrent checks through `create_app`'s real Redis client against a
+Testcontainers Redis. Before the fix it failed in CI: "200 of 300 fell back
+instead of reaching Redis". After the fix it passes.
+
+---
+
+## ADR-012: Shed load at the door, by in-flight requests
+
+**Context.** With the pool fixed, k6 still failed (CI run 48474841444). 500
+closed-loop VUs against 2 single-process replicas saturate the CPU. At about
+230 ms of queueing per request, the 250 ms backend timeout fired because of
+the API's own event-loop backlog, not because Redis was slow. The breaker
+opened and the limiter switched itself off precisely under load.
+
+**Options.**
+1. Raise the timeout. That hides the backlog, and every request keeps getting slower.
+2. Stop counting deadline expiry toward the breaker. Then a really slow Redis is never detected.
+3. Add think time to k6. That changes the question instead of answering it.
+4. **Shed load:** refuse work the process can't do in time, cheaply and early.
+
+**Decision.** Option 4. `LoadShedMiddleware` is the outermost middleware. Past
+`MAX_IN_FLIGHT` requests in flight it answers `503`, `Retry-After: 1`,
+`X-Load-Shed: 1` (problem+json), before any logging, limiter or Redis work.
+Health probes are exempt. It's off by default (`0`). Compose sets 64, equal to
+`REDIS_MAX_CONNECTIONS`, so an admitted request never waits for a Redis
+connection. Shed requests count in `http_requests_shed_total`.
+
+uvicorn's own `--limit-concurrency` was rejected: it counts open *connections*,
+and a client with many keep-alive connections (k6, any connection-pooling proxy)
+keeps it tripped, so every request would be refused.
+
+**Benchmark accounting.** k6 counts `503 + X-Load-Shed` as `shed_responses` and
+reports it per scenario next to served requests. It isn't folded into
+"unexpected": refusing work at capacity is the designed behaviour, and hiding it
+would overstate throughput. The correctness gates are unchanged: the hot key
+must admit exactly the limit, there must be zero degraded responses, and any
+other non-200/429 status fails the run.
+
+**Trade-off.** Under overload some clients get 503 instead of a slow 200 or 429.
+That's the point: a fast, honest refusal they can retry, instead of a limiter
+that silently stops limiting.

@@ -43,3 +43,4 @@ HTTP_DURATION = Histogram(
 )
 
 BREAKER_STATE_VALUES = {"closed": 0, "half_open": 1, "open": 2}
+SHED = Counter("http_requests_shed_total", "Requests answered 503 by load shedding before any work.")

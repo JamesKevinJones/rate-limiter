@@ -17,6 +17,7 @@ from rate_limiter.limiter import RateLimiter
 from rate_limiter.middleware import RateLimitMiddleware, make_key_func, parse_networks
 from rate_limiter.observability import RequestContextMiddleware, configure_logging
 from rate_limiter.problem import problem_body
+from rate_limiter.shedding import LoadShedMiddleware
 from rate_limiter.tracing import instrument_app, shutdown_tracing
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -54,6 +55,7 @@ def create_app(
   trusted_proxies: list[str] | None = None,
   metrics_enabled: bool | None = None,
   demo_keys: int | None = None,
+  max_in_flight: int | None = None,
 ) -> FastAPI:
   config = RateLimitConfig(
     max_requests=max_requests if max_requests is not None else int(os.getenv("RATE_LIMIT_MAX", "10")),
@@ -134,8 +136,16 @@ def create_app(
   app = FastAPI(title="Rate Limiter", lifespan=lifespan)
   app.state.limiter = limiter
   app.add_middleware(RateLimitMiddleware, limiter=limiter, key_func=key_func, exempt_paths=exempt)
-  # Added last = outermost, so 429/503 responses also get a request ID and an access log.
+  # Added after the limiter = outside it, so 429/503 responses also get a request ID and an access log.
   app.add_middleware(RequestContextMiddleware)
+  # Outermost of ours: a shed request costs no logging, limiter or Redis work (ADR-012).
+  if max_in_flight is None:
+    max_in_flight = int(os.getenv("MAX_IN_FLIGHT", "0"))
+  app.add_middleware(
+    LoadShedMiddleware,
+    max_in_flight=max_in_flight,
+    exempt_paths=frozenset({"/healthz", "/readyz", "/health", "/metrics"}),
+  )
   instrument_app(app)
   if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

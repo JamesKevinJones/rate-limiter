@@ -38,6 +38,11 @@ services:
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       # Private network only: Prometheus scrapes it; the port is bound to 127.0.0.1.
       METRICS_ENABLED: "true"
+      # Load shedding (ADR-012): at most this many requests in flight per replica;
+      # the rest get an immediate 503 + Retry-After. Equal to the Redis pool size,
+      # so an admitted request never waits for a connection.
+      MAX_IN_FLIGHT: ${MAX_IN_FLIGHT:-64}
+      REDIS_MAX_CONNECTIONS: ${REDIS_MAX_CONNECTIONS:-64}
       OTEL_SERVICE_NAME: rate-limiter
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     depends_on:
