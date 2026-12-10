@@ -57,27 +57,92 @@ class FlakyBackend(RateLimitBackend):
 
 
 # --- CircuitBreaker state machine -------------------------------------------
+# Failure-rate policy (ADR-004): open when at least `failure_rate` of the calls
+# in the last `window_seconds` failed, once at least `min_calls` were made.
 
 
-def test_breaker_opens_after_threshold_and_half_opens_after_reset() -> None:
+def breaker_at(clock: FakeClock, **kw: float) -> CircuitBreaker:
+  args = {"failure_rate": 0.5, "min_calls": 20, "window_seconds": 10, "reset_seconds": 5}
+  args.update(kw)
+  return CircuitBreaker(clock=clock, **args)  # type: ignore[arg-type]
+
+
+def test_correlated_timeout_burst_in_a_busy_window_does_not_open() -> None:
+  # The CI failure: one ~250 ms stall times out every in-flight call at once.
   clock = FakeClock()
-  breaker = CircuitBreaker(failure_threshold=3, reset_seconds=5, clock=clock)
-  for _ in range(2):
+  breaker = breaker_at(clock)
+  for _ in range(2000):
+    breaker.record_success()
+  for _ in range(64):
     breaker.record_failure()
   assert breaker.state == "closed"
+
+
+def test_outage_opens_as_soon_as_min_calls_fail() -> None:
+  clock = FakeClock()
+  breaker = breaker_at(clock)
+  for _ in range(19):
+    breaker.record_failure()
+  assert breaker.state == "closed"  # too few calls to judge
   breaker.record_failure()
   assert breaker.state == "open"
   assert breaker.allow_request() is False
 
+
+def test_failure_rate_threshold_is_inclusive_and_respected() -> None:
+  clock = FakeClock()
+  breaker = breaker_at(clock)
+  for _ in range(11):
+    breaker.record_success()
+  for _ in range(10):
+    breaker.record_failure()
+  assert breaker.state == "closed"  # 10/21 < 50%
+  breaker.record_failure()
+  assert breaker.state == "open"  # 11/22 = 50%
+
+
+def test_old_calls_leave_the_window() -> None:
+  clock = FakeClock()
+  breaker = breaker_at(clock)
+  for _ in range(1000):
+    breaker.record_success()
+  clock.now = 11.0  # the successes are now outside the 10 s window
+  for _ in range(20):
+    breaker.record_failure()
+  assert breaker.state == "open"
+
+
+def test_open_half_opens_after_reset_with_a_single_trial() -> None:
+  clock = FakeClock()
+  breaker = breaker_at(clock, min_calls=1)
+  breaker.record_failure()
+  assert breaker.state == "open"
+  clock.now = 4.9
+  assert breaker.allow_request() is False
   clock.now = 5.0
   assert breaker.allow_request() is True  # the single trial
   assert breaker.state == "half_open"
   assert breaker.allow_request() is False  # second caller waits for the trial
 
 
-def test_breaker_trial_success_closes_and_failure_reopens() -> None:
+def test_trial_success_closes_with_a_clean_window() -> None:
   clock = FakeClock()
-  breaker = CircuitBreaker(failure_threshold=1, reset_seconds=5, clock=clock)
+  breaker = breaker_at(clock, min_calls=1)
+  breaker.record_failure()
+  clock.now = 5.0
+  assert breaker.allow_request() is True
+  breaker.record_success()
+  assert breaker.state == "closed"
+  # Pre-outage failures must not reopen it on the next single failure.
+  breaker.record_success()
+  breaker.record_failure()
+  breaker.record_success()
+  assert breaker.state == "closed"
+
+
+def test_trial_failure_reopens() -> None:
+  clock = FakeClock()
+  breaker = breaker_at(clock, min_calls=1)
   breaker.record_failure()
   clock.now = 5.0
   assert breaker.allow_request() is True
@@ -85,16 +150,10 @@ def test_breaker_trial_success_closes_and_failure_reopens() -> None:
   assert breaker.state == "open"
   assert breaker.allow_request() is False
 
-  clock.now = 10.0
-  assert breaker.allow_request() is True
-  breaker.record_success()
-  assert breaker.state == "closed"
-  assert breaker.allow_request() is True
-
 
 def test_breaker_abandoned_trial_does_not_wedge() -> None:
   clock = FakeClock()
-  breaker = CircuitBreaker(failure_threshold=1, reset_seconds=5, clock=clock)
+  breaker = breaker_at(clock, min_calls=1)
   breaker.record_failure()
   clock.now = 5.0
   assert breaker.allow_request() is True  # trial starts, never reports (cancelled)
@@ -102,12 +161,12 @@ def test_breaker_abandoned_trial_does_not_wedge() -> None:
   assert breaker.allow_request() is True
 
 
-def test_success_resets_consecutive_failure_count() -> None:
-  breaker = CircuitBreaker(failure_threshold=2, reset_seconds=5, clock=FakeClock())
-  breaker.record_failure()
-  breaker.record_success()
-  breaker.record_failure()
-  assert breaker.state == "closed"
+def test_invalid_parameters_are_rejected() -> None:
+  import pytest
+
+  for bad in ({"failure_rate": 0}, {"failure_rate": 1.5}, {"min_calls": 0}, {"window_seconds": 0}):
+    with pytest.raises(ValueError):
+      breaker_at(FakeClock(), **bad)
 
 
 # --- Limiter fallback modes --------------------------------------------------
@@ -119,10 +178,10 @@ def limiter_with(backend: FlakyBackend, mode: str, clock: FakeClock | None = Non
     window_seconds=60,
     failure_mode=mode,  # type: ignore[arg-type]
     backend_timeout_seconds=0.05,
-    breaker_failure_threshold=2,
+    breaker_min_calls=2,
     breaker_reset_seconds=5,
   )
-  breaker = CircuitBreaker(2, 5, clock=clock or FakeClock())
+  breaker = CircuitBreaker(failure_rate=0.5, min_calls=2, reset_seconds=5, clock=clock or FakeClock())
   return RateLimiter(backend, config, breaker)
 
 

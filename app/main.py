@@ -65,7 +65,9 @@ def create_app(
     strategy=cast(Strategy, strategy or os.getenv("RATE_LIMIT_STRATEGY", "sliding_window")),
     failure_mode=cast(FailureMode, failure_mode or os.getenv("RATE_LIMIT_FAILURE_MODE", "open")),
     backend_timeout_seconds=float(os.getenv("RATE_LIMIT_BACKEND_TIMEOUT", "0.25")),
-    breaker_failure_threshold=int(os.getenv("RATE_LIMIT_BREAKER_THRESHOLD", "5")),
+    breaker_failure_rate=float(os.getenv("RATE_LIMIT_BREAKER_FAILURE_RATE", "0.5")),
+    breaker_min_calls=int(os.getenv("RATE_LIMIT_BREAKER_MIN_CALLS", "20")),
+    breaker_window_seconds=float(os.getenv("RATE_LIMIT_BREAKER_WINDOW", "10")),
     breaker_reset_seconds=float(os.getenv("RATE_LIMIT_BREAKER_RESET", "5")),
   )
 

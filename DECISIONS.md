@@ -89,18 +89,24 @@ limiter would turn a Redis outage into a full API outage.
 4. **Breaker plus configurable mode.**
 
 **Decision.** Option 4. Each backend call has a timeout (`RATE_LIMIT_BACKEND_TIMEOUT`,
-default 250 ms). After `RATE_LIMIT_BREAKER_THRESHOLD` consecutive failures the
-breaker opens and the backend is not called at all for `RATE_LIMIT_BREAKER_RESET`
-seconds. After that, one trial request decides whether it closes again. While
-degraded:
+default 250 ms). The breaker opens when at least `RATE_LIMIT_BREAKER_FAILURE_RATE`
+(default 50%) of the calls in the last `RATE_LIMIT_BREAKER_WINDOW` seconds (default
+10) failed, once at least `RATE_LIMIT_BREAKER_MIN_CALLS` (default 20) were made.
+Then the backend is not called at all for `RATE_LIMIT_BREAKER_RESET` seconds.
+After that, one trial request decides whether it closes again, and a successful
+trial starts from a clean window. While degraded:
 - `RATE_LIMIT_FAILURE_MODE=open` allows the request and marks it `x-ratelimit-degraded: fail-open`.
 - `RATE_LIMIT_FAILURE_MODE=closed` returns `503` problem+json with a `Retry-After` equal to the breaker reset.
 
 Every fallback increments `rate_limit_fallback_total{reason,mode}`.
-`rate_limit_circuit_state` shows the breaker state.
+`rate_limit_circuit_state` shows the breaker state, `rate_limit_circuit_opens_total`
+counts openings, and `rate_limit_backend_errors_total{error}` counts failures by type.
+
+*Amended (ADR-013):* the first version opened after 5 *consecutive* failures.
+That policy was replaced after a CI benchmark showed it opening on healthy Redis.
 
 **Trade-off.** The breaker is per process, not shared, so each replica discovers
-the outage on its own (up to threshold × replicas slow calls). Sharing breaker
+the outage on its own (up to min_calls × replicas slow calls). Sharing breaker
 state would need the very dependency that is down.
 
 ---
@@ -303,3 +309,34 @@ that contention is what the test measures. The server and the gates are unchange
 **Trade-off.** Under overload some clients get 503 instead of a slow 200 or 429.
 That's the point: a fast, honest refusal they can retry, instead of a limiter
 that silently stops limiting.
+
+---
+
+## ADR-013: The breaker judges a failure rate, not consecutive failures
+
+**Context.** With shedding in place (ADR-012), the k6 job still failed about
+half the time with identical code. A diagnostics run (48497623070, attempt 2)
+added the evidence: 34,792 of 35,428 fallbacks had reason `breaker_open`, and
+only 636 were real backend errors, all `TimeoutError`. The breaker opened **50
+times** in 30 s while the Redis container sat at 3% CPU (5% max). The API
+replicas peaked at 98-99% of their single core. A short event-loop stall times
+out every in-flight call at once (up to `MAX_IN_FLIGHT` = 64). "5 consecutive
+failures" read each stall as an outage, even though only about 1.6% of calls
+failed, and each opening then failed open for 5 s.
+
+**Options.**
+1. Raise the timeout. The stall still times out a burst, just less often.
+2. Fewer VUs or less shedding. That tunes the benchmark around the bug instead of fixing it.
+3. Fail closed in the benchmark. That measures 503s instead of the limiter, and
+   it's the wrong default for this demo.
+4. **A failure-rate breaker**, as resilience4j and Hystrix use.
+
+**Decision.** Option 4 (see ADR-004 for the parameters). In the failing run, 64
+failures in a 10 s window of about 13,000 calls is about 0.5%, far below 50%. A
+real outage fails 100% of calls and opens the breaker within `min_calls` (20)
+calls, like before.
+
+**Trade-off.** If Redis degrades only partly (say 30% of calls fail) the breaker
+stays closed, so those requests fall back one by one, each after the full
+timeout. A consecutive count would have opened sooner. The rate threshold is a
+setting, and 50% is the usual starting point.

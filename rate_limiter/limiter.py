@@ -37,7 +37,10 @@ class RateLimiter:
     self._backend = backend
     self._config = config or RateLimitConfig()
     self._breaker = breaker or CircuitBreaker(
-      self._config.breaker_failure_threshold, self._config.breaker_reset_seconds
+      failure_rate=self._config.breaker_failure_rate,
+      min_calls=self._config.breaker_min_calls,
+      window_seconds=self._config.breaker_window_seconds,
+      reset_seconds=self._config.breaker_reset_seconds,
     )
     self.fallback_count = 0
 

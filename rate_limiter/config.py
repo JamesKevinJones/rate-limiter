@@ -18,7 +18,9 @@ class RateLimitConfig:
   # "open" lets traffic through unprotected; "closed" rejects it with 503.
   failure_mode: FailureMode = "open"
   backend_timeout_seconds: float = 0.25
-  breaker_failure_threshold: int = 5
+  breaker_failure_rate: float = 0.5
+  breaker_min_calls: int = 20
+  breaker_window_seconds: float = 10.0
   breaker_reset_seconds: float = 5.0
 
   def __post_init__(self) -> None:
