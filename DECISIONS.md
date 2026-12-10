@@ -219,8 +219,17 @@ random key (or a fresh fake IP) with every request and never be throttled.
   real multi-tenant service would look keys up in a store (or verify a signed
   token) instead. That's out of scope here.
 - On the Vercel demo the proxy addresses aren't a fixed list, so
-  `TRUSTED_PROXIES` stays empty, and every visitor shares the bucket of the edge
-  address the function sees. The demo shows the mechanism, not per-user fairness.
+  `TRUSTED_PROXIES` stays empty, and without keys every visitor shares the bucket
+  of the edge address the function sees.
+- **Public demo keys** fix that for the demo. `RATE_LIMIT_DEMO_KEYS=N` (default
+  0, off) adds `demo-1` .. `demo-N` to the allow-list, and `/api/config` reports
+  N. The dashboard picks one at random per visitor, keeps it in `localStorage`,
+  and sends it as `X-API-Key`. These keys are public, since anyone can read the
+  page's JS. A single shared demo key would just recreate one shared bucket, so
+  a pool spreads visitors out. The cost is that a deliberate abuser can cycle
+  through the whole pool, so abuse is capped at N x limit per window, not at one
+  limit. That's acceptable for a demo and wrong for paid keys, which is why it's
+  off unless set.
 - The k6 benchmark sends `bench-hot` and `bench-tenant-1..500`, which CI puts in
   the allow-list. Without them, every VU would collapse into k6's single IP bucket.
 

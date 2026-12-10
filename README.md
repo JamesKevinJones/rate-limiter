@@ -178,8 +178,10 @@ tests/               unit; tests/integration = Testcontainers
 - One Redis is a single point of failure for the shared limit. Failure mode decides
   what that costs. Redis Cluster works (one key per script), but it isn't tested here.
 - The Vercel demo runs the in-memory backend: it's one serverless instance, so its
-  limits aren't shared or durable. With no fixed proxy list, visitors there share
-  one bucket.
+  limits aren't shared or durable. Visitors get separate buckets only when
+  `RATE_LIMIT_DEMO_KEYS` is set: the page hands each visitor a public `demo-<n>`
+  key, so abuse is capped at N x limit (ADR-010). Without it, everyone shares one
+  bucket.
 
 ## Licence
 

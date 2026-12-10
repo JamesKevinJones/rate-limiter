@@ -72,3 +72,46 @@ async def test_api_keys_and_trusted_proxies_read_from_env(monkeypatch) -> None: 
     keyed = await client.get("/api/resource", headers={"X-API-Key": "env-key"})
     fwd = await client.get("/api/resource", headers={"X-Forwarded-For": "4.4.4.4"})
   assert (keyed.status_code, fwd.status_code) == (200, 200)
+
+
+async def test_demo_keys_are_off_by_default(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+  monkeypatch.delenv("RATE_LIMIT_DEMO_KEYS", raising=False)
+  app = create_app(max_requests=1, use_redis=False)
+  async with client_for(app) as client:
+    first = await client.get("/api/resource", headers={"X-API-Key": "demo-1"})
+    second = await client.get("/api/resource", headers={"X-API-Key": "demo-2"})
+    config = (await client.get("/api/config")).json()
+  assert (first.status_code, second.status_code) == (200, 429)  # both fell back to IP
+  assert config["demo_keys"] == 0
+
+
+async def test_demo_key_count_from_env_expands_to_numbered_keys(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+  monkeypatch.setenv("RATE_LIMIT_DEMO_KEYS", "50")
+  app = create_app(max_requests=1, use_redis=False)
+  async with client_for(app) as client:
+    codes = [
+      (await client.get("/api/resource", headers={"X-API-Key": key})).status_code
+      for key in ("demo-1", "demo-50", "demo-1")
+    ]
+    config = (await client.get("/api/config")).json()
+  assert codes == [200, 200, 429]  # demo-1 and demo-50 have separate buckets
+  assert config["demo_keys"] == 50
+
+
+async def test_unlisted_demo_key_falls_back_to_ip() -> None:
+  app = create_app(max_requests=1, use_redis=False, demo_keys=50)
+  async with client_for(app) as client:
+    first = await client.get("/api/resource", headers={"X-API-Key": "demo-999"})
+    second = await client.get("/api/resource", headers={"X-API-Key": "demo-0"})
+    own = await client.get("/api/resource", headers={"X-API-Key": "demo-7"})
+  assert (first.status_code, second.status_code, own.status_code) == (200, 429, 200)
+
+
+async def test_demo_keys_merge_with_api_keys() -> None:
+  app = create_app(max_requests=1, use_redis=False, api_keys=["partner"], demo_keys=2)
+  async with client_for(app) as client:
+    codes = [
+      (await client.get("/api/resource", headers={"X-API-Key": k})).status_code
+      for k in ("partner", "demo-2", "partner")
+    ]
+  assert codes == [200, 200, 429]

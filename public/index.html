@@ -28,7 +28,7 @@
       <h2>How it works</h2>
       <p>
         This API enforces a <strong>sliding window</strong> rate limit per client.
-        Clients are identified by <code>X-API-Key</code> header when provided, otherwise by IP address.
+        Clients are limited by IP address, unless they send an <code>X-API-Key</code> the server has allow-listed. When this demo enables public demo keys, this page gives you one at random so you get your own bucket.
         Exceeded requests receive <code>HTTP 429</code> with a <code>Retry-After</code> header.
       </p>
       <div class="tags">
@@ -53,8 +53,8 @@
       <section class="card">
         <h2>Live tester</h2>
         <form id="tester-form" class="tester-form">
-          <label for="api-key">API Key (optional)</label>
-          <input id="api-key" type="text" placeholder="e.g. demo-key-1" autocomplete="off">
+          <label for="api-key">API Key (allow-listed keys only)</label>
+          <input id="api-key" type="text" placeholder="e.g. demo-7" autocomplete="off">
 
           <label for="burst-count">Burst size</label>
           <div class="burst-row">

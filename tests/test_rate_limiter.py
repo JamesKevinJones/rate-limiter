@@ -207,4 +207,5 @@ async def test_api_config_returns_limits(client: AsyncClient) -> None:
     "window_seconds": 60,
     "backend": "memory",
     "failure_mode": "open",
+    "demo_keys": 0,
   }

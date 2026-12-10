@@ -53,6 +53,7 @@ def create_app(
   api_keys: list[str] | None = None,
   trusted_proxies: list[str] | None = None,
   metrics_enabled: bool | None = None,
+  demo_keys: int | None = None,
 ) -> FastAPI:
   config = RateLimitConfig(
     max_requests=max_requests if max_requests is not None else int(os.getenv("RATE_LIMIT_MAX", "10")),
@@ -98,8 +99,16 @@ def create_app(
   if metrics_enabled is None:
     metrics_enabled = _env_bool("METRICS_ENABLED")
   exempt = EXEMPT_PATHS | ({"/metrics"} if metrics_enabled else set())
+  if demo_keys is None:
+    demo_keys = int(os.getenv("RATE_LIMIT_DEMO_KEYS", "0"))
+  # Public demo keys (ADR-010): the dashboard gives each visitor one of
+  # demo-1..demo-N, so visitors get separate buckets. Off unless N > 0.
+  listed_keys = [
+    *(api_keys if api_keys is not None else _env_list("RATE_LIMIT_API_KEYS")),
+    *(f"demo-{i}" for i in range(1, demo_keys + 1)),
+  ]
   key_func = make_key_func(
-    api_keys if api_keys is not None else _env_list("RATE_LIMIT_API_KEYS"),
+    listed_keys,
     parse_networks(trusted_proxies if trusted_proxies is not None else _env_list("TRUSTED_PROXIES")),
   )
 
@@ -173,6 +182,7 @@ def create_app(
       "window_seconds": config.window_seconds,
       "backend": backend.name,
       "failure_mode": config.failure_mode,
+      "demo_keys": demo_keys,
     }
 
   @app.get("/api/resource")
