@@ -53,38 +53,59 @@ Design decisions and their trade-offs are in [DECISIONS.md](DECISIONS.md). The s
 
 ## Results
 
-From the `benchmark` CI job: `docker compose up`, then k6 with **500 VUs** on
-the same Docker network. 250 VUs hammer **one** key while 250 spread over
-per-VU keys, for 30 s, against 2 API replicas and limit 1000 per 60 s.
+From the `benchmark` CI job, [run 48500610956](https://github.com/JamesKevinJones/rate-limiter/actions/runs/48500610956)
+(branch head `9fce850`, PR merge commit `f9dc45e`, 2026-12-10, three attempts in a
+row). The job runs `docker compose up`, then k6 with **500 VUs** on the same Docker
+network for 30 s against 2 API replicas, with a limit of 1000 per 60 s. 250 VUs hammer
+**one** key; 250 use one key each.
 
-> TODO(kevin): numbers pending the first CI run on this branch. They are copied
-> from that run's job summary, with the run link, runner specs and commit SHA.
-> None are filled in by hand.
+Runner: GitHub-hosted ubuntu-24.04, 4 vCPU (Intel Xeon Platinum 8573C on attempt 1,
+Xeon 6975P-C on 2 and 3), 15 GiB, Docker 28.0.4. k6, both replicas, Redis, Prometheus,
+Grafana and Jaeger all share that one VM.
 
-| Scenario | VUs | Requests | req/s | p50 ms | p95 ms | p99 ms |
-|---|---|---|---|---|---|---|
-| contention (1 key) | 250 | pending | pending | pending | pending | pending |
-| multi_tenant (250 keys) | 250 | pending | pending | pending | pending | pending |
+| Attempt | Scenario | Requests | Served (200/429) | Served req/s | Shed (503) | p50 ms | p95 ms | p99 ms |
+|---|---|---|---|---|---|---|---|---|
+| 1 | contention (1 key) | 23,087 | 17,126 | 551 | 5,961 | 52.12 | 105.50 | 168.58 |
+| 1 | multi_tenant (250 keys) | 19,831 | 14,210 | 458 | 5,621 | 53.44 | 111.04 | 1,612.49 |
+| 2 | contention (1 key) | 32,528 | 26,280 | 847 | 6,248 | 31.98 | 67.15 | 96.02 |
+| 2 | multi_tenant (250 keys) | 29,596 | 23,462 | 756 | 6,134 | 31.97 | 67.22 | 100.18 |
+| 3 | contention (1 key) | 32,179 | 26,012 | 839 | 6,167 | 31.17 | 60.32 | 87.49 |
+| 3 | multi_tenant (250 keys) | 32,067 | 25,950 | 837 | 6,117 | 30.95 | 59.93 | 84.86 |
 
-| Correctness check | Result |
-|---|---|
-| Hot key admitted (limit 1000, 2 replicas, 250 VUs) | pending |
-| Degraded (fallback) responses | pending |
-| 8 processes × 50 concurrent requests, one key, limit 100 (Testcontainers) | pending: the test asserts exactly 100 for both strategies |
+Latencies cover every response, shed ones included. "Shed" is the load shedder
+answering 503 + `Retry-After` at `MAX_IN_FLIGHT=16` per replica (ADR-012). The VUs
+honour `Retry-After`. Between 19% and 27% of requests were shed: 500 VUs with no think time
+is more than two single-core replicas can serve, and refusing early is the
+designed behaviour.
 
-These are GitHub-hosted 4-vCPU runners, with k6, both replicas, Redis and the
-monitoring stack on one VM. Treat the absolute latency as pessimistic. The
-correctness rows don't depend on hardware.
+| Correctness check | Attempt 1 | Attempt 2 | Attempt 3 |
+|---|---|---|---|
+| Hot key admitted (limit 1000, 2 replicas, 250 VUs) | **1000** | **1000** | **1000** |
+| Degraded (fail-open) responses | 0 | 0 | 0 |
+| Breaker openings | 0 | 0 | 0 |
+| Limiter overhead p50 / p99 (Prometheus) | 16.8 / 90.9 ms | 8.8 / 49.2 ms | 8.6 / 48.0 ms |
+
+Also in that run: the Testcontainers test, where 8 processes x 50 concurrent requests
+hit one key with a limit of 100, admitted exactly 100 for both strategies.
+
+These are shared CI VMs, so treat absolute numbers as pessimistic and noisy between
+attempts (attempt 1's multi_tenant p99 is the outlier). The correctness rows don't
+depend on hardware. Getting here took four fixes, each found from CI evidence: a
+non-blocking Redis pool, no load shedding, a consecutive-failure breaker, and an
+oversized in-flight cap. They're recorded in ADR-011 to ADR-013.
 
 Reproduce:
 
 ```bash
+# k6's keys must be allow-listed, or they all share k6's one IP bucket.
+export RATE_LIMIT_API_KEYS="bench-hot,$(seq -f 'bench-tenant-%g' 1 500 | paste -sd, -)"
 docker compose up -d --build --wait
 docker run --rm --network rate-limiter_default -v "$PWD/benchmarks:/bench:ro" \
   grafana/k6:1.8.3 run -e BASE_URL=http://api:8000 -e LIMIT=100 /bench/k6-load-test.js
 ```
 
-`LIMIT` must match `RATE_LIMIT_MAX` (compose defaults to 100; CI uses 1000).
+`LIMIT` must match `RATE_LIMIT_MAX` (compose defaults to 100; CI uses 1000). Use a
+fresh stack between runs: the benchmark keys are fixed.
 
 ## Quickstart
 
