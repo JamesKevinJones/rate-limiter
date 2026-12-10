@@ -1,5 +1,6 @@
 """Client identity must not be chosen by the client (review finding 1)."""
 
+import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.main import create_app
@@ -115,3 +116,10 @@ async def test_demo_keys_merge_with_api_keys() -> None:
       for k in ("partner", "demo-2", "partner")
     ]
   assert codes == [200, 200, 429]
+
+
+@pytest.mark.parametrize("count", [-1, 1001])
+def test_demo_key_count_is_bounded(count: int) -> None:
+  # Each key is a set entry built at startup; a typo like 1000000 must fail fast.
+  with pytest.raises(ValueError, match="RATE_LIMIT_DEMO_KEYS"):
+    create_app(use_redis=False, demo_keys=count)

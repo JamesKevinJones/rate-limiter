@@ -12,9 +12,11 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
+from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from rate_limiter import metrics
+from rate_limiter.problem import PROBLEM_CONTENT_TYPE, problem_body
 from rate_limiter.tracing import current_trace_id
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -24,6 +26,23 @@ REQUEST_ID_HEADER = b"x-request-id"
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 access_logger = logging.getLogger("rate_limiter.access")
+error_logger = logging.getLogger("rate_limiter.error")
+
+
+def route_template(scope: Scope) -> str:
+  """The matched route's template, e.g. "/items/{id}", to keep label cardinality bounded.
+
+  The router sets scope["route"] only for requests that reach it. A 429 or a
+  shed 503 is answered before that, so match the app's routes here instead.
+  """
+  route = scope.get("route")
+  if route is None:
+    for candidate in getattr(scope.get("app"), "routes", ()):
+      match, _ = candidate.matches(scope)
+      if match == Match.FULL:
+        route = candidate
+        break
+  return str(getattr(route, "path", None) or "unmatched")
 
 
 class JsonFormatter(logging.Formatter):
@@ -78,11 +97,13 @@ class RequestContextMiddleware:
     token = request_id_var.set(request_id)
     start = time.perf_counter()
     status = 500
+    started = False
 
     async def send_wrapper(message: Message) -> None:
-      nonlocal status
+      nonlocal status, started
       if message["type"] == "http.response.start":
         status = message["status"]
+        started = True
         headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != REQUEST_ID_HEADER]
         headers.append((REQUEST_ID_HEADER, request_id.encode()))
         message = {**message, "headers": headers}
@@ -90,10 +111,24 @@ class RequestContextMiddleware:
 
     try:
       await self.app(scope, receive, send_wrapper)
+    except Exception:
+      if started:
+        raise  # too late for a clean 500; let the server close the connection
+      # Answer here rather than in Starlette's ServerErrorMiddleware, which sits
+      # outside this layer and would send a 500 without the request ID.
+      error_logger.exception("unhandled error", extra={"fields": {"path": scope.get("path")}})
+      body = problem_body(500, "Internal Server Error", "Unexpected error.", instance=scope.get("path"))
+      await send_wrapper(
+        {
+          "type": "http.response.start",
+          "status": 500,
+          "headers": [(b"content-type", PROBLEM_CONTENT_TYPE), (b"content-length", str(len(body)).encode())],
+        }
+      )
+      await send_wrapper({"type": "http.response.body", "body": body})
     finally:
       elapsed = time.perf_counter() - start
-      # Route template, not raw path, to keep label cardinality bounded.
-      route = getattr(scope.get("route"), "path", None) or "unmatched"
+      route = route_template(scope)
       method = str(scope.get("method", ""))
       metrics.HTTP_REQUESTS.labels(method, route, str(status)).inc()
       metrics.HTTP_DURATION.labels(method, route).observe(elapsed)
