@@ -109,3 +109,20 @@ async def test_unreachable_redis_uses_failure_mode(mode: str, allowed: bool) -> 
   assert result.allowed is allowed
   assert await limiter.ready() is False
   await limiter.close()
+
+
+async def test_app_redis_backend_survives_more_concurrency_than_pool_size(redis_url: str) -> None:
+  # Regression for the k6 failure: one replica with ~250 requests in flight.
+  # redis-py's default asyncio pool raises MaxConnectionsError past 100 checked-out
+  # connections instead of waiting, which tripped the breaker into fail-open.
+  from app.main import create_app
+
+  app = create_app(max_requests=100, window_seconds=60, use_redis=True, redis_url=redis_url)
+  limiter = app.state.limiter
+  ident = f"pool-{uuid.uuid4().hex}"
+  results = await asyncio.gather(*[limiter.is_allowed(ident) for _ in range(300)])
+  await limiter.close()
+
+  degraded = sum(r.degraded for r in results)
+  assert degraded == 0, f"{degraded} of 300 fell back instead of reaching Redis"
+  assert sum(r.allowed for r in results) == 100
