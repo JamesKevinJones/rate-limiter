@@ -35,11 +35,28 @@ async function loadConfig() {
     cfgAlgorithm.textContent = data.algorithm;
     cfgMax.textContent = String(data.max_requests);
     cfgWindow.textContent = `${data.window_seconds}s`;
+    assignDemoKey(Number(data.demo_keys) || 0);
   } catch {
     cfgAlgorithm.textContent = "sliding_window";
     cfgMax.textContent = "10";
     cfgWindow.textContent = "60s";
   }
+}
+
+// When the server allow-lists demo keys (demo-1..demo-N), give this visitor one
+// at random and keep it, so each visitor gets their own bucket instead of
+// sharing an IP bucket with everyone behind the same proxy.
+const DEMO_KEY_STORAGE = "rate-limiter-demo-key";
+
+function assignDemoKey(poolSize) {
+  if (poolSize < 1 || apiKeyInput.value.trim()) return;
+  let key = localStorage.getItem(DEMO_KEY_STORAGE);
+  const n = key ? Number(key.replace("demo-", "")) : 0;
+  if (!(n >= 1 && n <= poolSize)) {
+    key = `demo-${1 + Math.floor(Math.random() * poolSize)}`;
+    localStorage.setItem(DEMO_KEY_STORAGE, key);
+  }
+  apiKeyInput.value = key;
 }
 
 function buildHeaders() {

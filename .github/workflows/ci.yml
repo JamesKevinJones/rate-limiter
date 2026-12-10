@@ -1,0 +1,164 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  lint:
+    name: format, lint, types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+      - run: uv venv && uv pip install -e ".[dev]"
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync mypy
+
+  test:
+    name: unit + Testcontainers integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      REQUIRE_DOCKER: "1" # integration tests fail instead of skipping if Docker is missing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+      - run: uv venv && uv pip install -e ".[dev]"
+      - run: uv run --no-sync pytest -v -rs --durations=10
+
+  image:
+    name: docker build + Trivy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image
+        run: docker buildx build --load -t rate-limiter:ci .
+      - name: Smoke test the image
+        run: |
+          docker run -d --name smoke -p 8000:8000 rate-limiter:ci
+          for i in $(seq 1 30); do curl -fsS localhost:8000/healthz && break; sleep 1; done
+          curl -fsS localhost:8000/readyz
+          docker stop -t 15 smoke
+          docker logs smoke 2>&1 | tail -5
+          docker logs smoke 2>&1 | grep -q "Application shutdown complete" # graceful SIGTERM
+      - name: Trivy (fail on CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: rate-limiter:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+  benchmark:
+    name: compose stack + k6 (500 VUs)
+    needs: [test, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RATE_LIMIT_MAX: "1000"
+      RATE_LIMIT_WINDOW: "60"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Runner specs (benchmark numbers are only meaningful with these)
+        run: |
+          {
+            echo "### Runner"
+            echo '```'
+            echo "runner: ${{ runner.os }} ${{ runner.arch }} (GitHub-hosted ubuntu-24.04)"
+            echo "cpu: $(lscpu | sed -n 's/^Model name:\s*//p') x $(nproc)"
+            echo "mem: $(free -h | awk '/Mem:/ {print $2}')"
+            echo "docker: $(docker version --format '{{.Server.Version}}')"
+            echo "commit: ${GITHUB_SHA}"
+            echo "date: $(date -u +%Y-%m-%dT%H:%MZ)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Start the stack (one command)
+        run: |
+          # k6 keys must be allow-listed, or the API keys them all by k6's one IP.
+          export RATE_LIMIT_API_KEYS="bench-hot,$(seq -f 'bench-tenant-%g' 1 500 | paste -sd, -)"
+          docker compose up -d --build --wait --wait-timeout 120
+      - name: Check observability wiring
+        run: |
+          # Both API replicas are scraped.
+          for i in $(seq 1 30); do
+            up=$(curl -fsS --get localhost:9090/api/v1/query --data-urlencode 'query=sum(up{job="rate-limiter"})' | jq -r '.data.result[0].value[1] // 0')
+            [ "$up" = "2" ] && break; sleep 2
+          done
+          echo "replicas up: $up"; [ "$up" = "2" ]
+          # The dashboard is provisioned and Grafana can query Prometheus through it.
+          curl -fsS localhost:3000/api/dashboards/uid/rate-limiter | jq -r '.dashboard.title'
+          curl -fsS -X POST localhost:3000/api/ds/query -H 'content-type: application/json' \
+            -d '{"queries":[{"refId":"A","datasource":{"uid":"prometheus"},"expr":"up","instant":true}],"from":"now-5m","to":"now"}' \
+            | jq -e '.results.A.frames | length > 0'
+      - name: k6 load test
+        run: |
+          mkdir -p results && chmod 777 results
+          # Per-container CPU every 5 s while k6 runs, to see whether the runner saturates.
+          ( while true; do docker stats --no-stream --format '{{.Name}} {{.CPUPerc}}' >> results/cpu.txt; sleep 5; done ) &
+          STATS_PID=$!
+          trap 'kill $STATS_PID 2>/dev/null || true' EXIT
+          docker run --rm --name k6 --network rate-limiter_default \
+            -v "$PWD/benchmarks:/bench:ro" -v "$PWD/results:/results" \
+            grafana/k6:1.8.3 run \
+            -e BASE_URL=http://api:8000 -e LIMIT=${RATE_LIMIT_MAX} -e OUT_DIR=/results \
+            /bench/k6-load-test.js
+      - name: Limiter overhead and Redis latency from Prometheus
+        if: always()
+        run: |
+          sleep 10 # one more scrape after the run
+          q() { curl -fsS --get localhost:9090/api/v1/query --data-urlencode "query=$1" | jq -r '.data.result[0].value[1] // "n/a"'; }
+          {
+            echo; echo "### Server-side (Prometheus, last 2 min)"
+            echo "| Metric | p50 | p99 |"; echo "|---|---|---|"
+            for m in rate_limit_check_duration_seconds rate_limit_redis_latency_seconds; do
+              p50=$(q "histogram_quantile(0.50, sum by (le) (rate(${m}_bucket[2m])))")
+              p99=$(q "histogram_quantile(0.99, sum by (le) (rate(${m}_bucket[2m])))")
+              echo "| ${m} | ${p50} s | ${p99} s |"
+            done
+            echo; echo "fallbacks: $(q 'sum(rate_limit_fallback_total) or vector(0)'), script reloads: $(q 'sum(rate_limit_script_reloads_total)')"
+            qa() { curl -fsS --get localhost:9090/api/v1/query --data-urlencode "query=$1" | jq -r '.data.result[] | "\(.metric | to_entries | map("\(.key)=\(.value)") | join(",")): \(.value[1])"'; }
+            echo; echo "fallbacks by reason:"; qa 'sum by (reason, mode) (rate_limit_fallback_total)'
+            echo "backend errors by type:"; qa 'sum by (error) (rate_limit_backend_errors_total)'
+            echo "breaker opens: $(q 'sum(rate_limit_circuit_opens_total) or vector(0)')"
+            echo "shed: $(q 'sum(http_requests_shed_total) or vector(0)')"
+            echo; echo "CPU % during k6 (container: mean / max over 5 s samples):"
+            awk '{gsub("%","",$2); n[$1]++; s[$1]+=$2; if ($2+0>m[$1]+0) m[$1]=$2+0} END {for (c in n) printf "%s: %.0f / %.0f\n", c, s[c]/n[c], m[c]}' results/cpu.txt 2>/dev/null | sort
+          } | tee results/server-side.md # own file: benchmark.md belongs to the k6 container's uid
+      - name: Publish results
+        if: always()
+        run: cat results/benchmark.md results/server-side.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: benchmark-results
+          path: results/
+      - name: Stack logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

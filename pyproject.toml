@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rate-limiter"
-version = "0.1.0"
+version = "0.2.0"
 description = "Scalable FastAPI rate limiter with Redis and in-memory backends"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,6 +12,11 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
     "redis[hiredis]>=5.2.0",
+    "prometheus-client>=0.21.0",
+    "opentelemetry-api>=1.28.0",
+    "opentelemetry-sdk>=1.28.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.28.0",
+    "opentelemetry-instrumentation-fastapi>=0.49b0",
 ]
 
 [project.scripts]
@@ -22,6 +27,11 @@ dev = [
     "httpx>=0.28.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
+    "pytest-timeout>=2.3.0",
+    "fakeredis[lua]>=2.26.0",
+    "testcontainers[redis]>=4.8.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -34,3 +44,26 @@ entrypoint = "app.main:app"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = ["integration: needs Docker (real Redis via Testcontainers)"]
+
+[tool.ruff]
+line-length = 110
+indent-width = 2
+target-version = "py311"
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "S", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S603", "S311", "S104"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["rate_limiter", "app"]
+
+[[tool.mypy.overrides]]
+module = ["fakeredis.*"]
+ignore_missing_imports = true
