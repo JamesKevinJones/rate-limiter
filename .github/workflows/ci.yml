@@ -136,10 +136,10 @@ jobs:
               echo "| ${m} | ${p50} s | ${p99} s |"
             done
             echo; echo "fallbacks: $(q 'sum(rate_limit_fallback_total) or vector(0)'), script reloads: $(q 'sum(rate_limit_script_reloads_total)')"
-          } | tee -a results/benchmark.md
+          } | tee results/server-side.md # own file: benchmark.md belongs to the k6 container's uid
       - name: Publish results
         if: always()
-        run: cat results/benchmark.md >> "$GITHUB_STEP_SUMMARY" || true
+        run: cat results/benchmark.md results/server-side.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
