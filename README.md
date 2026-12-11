@@ -53,6 +53,8 @@ Design decisions and their trade-offs are in [docs/DECISIONS.md](docs/DECISIONS.
 
 ## Results
 
+### Sliding window
+
 From the `benchmark` CI job, [run 48500610956](https://github.com/JamesKevinJones/rate-limiter/actions/runs/48500610956)
 (branch head `9fce850`, PR merge commit `f9dc45e`, 2026-12-10, three attempts in a
 row). The job runs `docker compose up`, then k6 with **500 VUs** on the same Docker
@@ -94,7 +96,34 @@ depend on hardware. Getting here took four fixes, each found from CI evidence: a
 non-blocking Redis pool, no load shedding, a consecutive-failure breaker, and an
 oversized in-flight cap. They're recorded in ADR-011 to ADR-013.
 
-Reproduce:
+### Token bucket
+
+The same 500-VU workload ran for 30 s against two replicas with a shared Redis bucket
+(capacity 1,000, refill 1,000 tokens per 60 s). This single run used a GitHub-hosted
+Ubuntu 24.04 runner with four Intel Xeon 6975P-C vCPUs, 15 GiB RAM and Docker 28.0.4.
+[GitHub Actions run 48715163322, commit `1f48f2f`, 11 December 2026](https://github.com/JamesKevinJones/rate-limiter/actions/runs/48715163322/job/149748209727)
+
+| Scenario | VUs | Requests | Served (200/429) | Served req/s | Shed (503) | p50 ms | p95 ms | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| One shared key | 250 | 31,014 | 24,733 | 797 | 6,281 | 33.59 | 69.95 | 92.99 |
+| One key per VU | 250 | 29,267 | 23,025 | 742 | 6,242 | 34.02 | 70.53 | 97.65 |
+
+The shared key admitted **1,499** requests and returned 429 for **23,234**. The bucket
+started full and refilled during the run. The gate allowed 1,000–1,517 admissions,
+including one second for in-flight requests. Across both scenarios, k6 recorded zero
+degraded responses and zero unexpected statuses. Prometheus recorded zero breaker
+openings and limiter overhead of 9.53 ms at p50 and 49.56 ms at p99. Client latency
+percentiles include shed responses. Served rates use the measured run length of 31.0 s.
+
+To repeat the token-bucket run in GitHub Actions:
+
+```powershell
+gh workflow run ci.yml --ref bench/token-bucket -f strategy=token_bucket
+```
+
+Use `--ref main` after the workflow change merges.
+
+### Reproduce locally (Bash)
 
 ```bash
 # k6's keys must be allow-listed, or they all share k6's one IP bucket.
