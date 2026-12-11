@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      strategy:
+        description: Rate-limiting strategy for the benchmark
+        type: choice
+        default: sliding_window
+        options: [sliding_window, token_bucket]
 
 permissions:
   contents: read
@@ -82,7 +88,7 @@ jobs:
       RATE_LIMIT_MAX: "1000"
       RATE_LIMIT_WINDOW: "60"
       # Passed to both the stack and k6: the hot-key gate depends on it.
-      RATE_LIMIT_STRATEGY: sliding_window
+      RATE_LIMIT_STRATEGY: ${{ inputs.strategy || 'sliding_window' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Runner specs (benchmark numbers are only meaningful with these)
